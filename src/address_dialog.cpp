@@ -13,7 +13,7 @@
 namespace {
 
 constexpr wchar_t kClass[] = L"QuestBrightnessAddressWindow";
-constexpr wchar_t kTitle[] = L"Quest Headset Brightness";
+constexpr wchar_t kTitle[] = L"Quest Root Tools";
 enum { kIdIp = 101, kIdPort = 102 };
 
 struct State {

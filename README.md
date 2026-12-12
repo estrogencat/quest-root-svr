@@ -2,12 +2,12 @@
 
 SteamVR add-ons for **rooted** Meta Quest headsets, for when you play through **Virtual Desktop**.
 
-Right now there's one: **Quest Headset Brightness**.
+They show up in SteamVR's settings as **Quest Root Tools**.
 
 > [!WARNING]
 > These need a rooted headset. If yours isn't rooted, they won't do anything. Your headset won't be harmed, but the add-on's status will just say it needs root access.
 
-## Quest Headset Brightness
+## What it does
 
 Turn your Quest's screen down further than it normally allows, right from SteamVR.
 
@@ -65,7 +65,7 @@ The add-on will find ADB there by itself. It also finds the copy that comes with
 
 1. Plug your headset into your PC with a USB cable.
 2. Put on your headset. When it asks **Allow USB debugging?**, tick **Always allow from this computer** and select **Allow**.
-3. In SteamVR, open **Settings → Quest Headset Brightness** and select **Find Headset**.
+3. In SteamVR, open **Settings → Quest Root Tools** and select **Find Headset**.
 4. If your root manager asks whether to give **Shell** root access, allow it.
 5. Once **Status** says *Connected*, you can unplug the cable.
 
@@ -83,7 +83,7 @@ Once it's connected, move **Display Brightness** in SteamVR's video settings, or
 
 ## Settings
 
-You'll find these in **SteamVR Settings → Quest Headset Brightness**.
+You'll find these in **SteamVR Settings → Quest Root Tools**.
 
 | Setting | What it does |
 | --- | --- |
