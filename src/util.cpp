@@ -53,7 +53,8 @@ static HANDLE ChildJob() {
 }
 
 ProcResult RunHidden(const std::wstring& exe, const std::wstring& args, DWORD timeout_ms,
-                     const std::atomic<bool>* cancel) {
+                     const std::atomic<bool>* cancel,
+                     const std::function<void(const char*, size_t)>& on_output) {
     ProcResult r;
 
     SECURITY_ATTRIBUTES sa{sizeof sa, nullptr, TRUE};
@@ -105,8 +106,10 @@ ProcResult RunHidden(const std::wstring& exe, const std::wstring& args, DWORD ti
     auto drain = [&] {
         DWORD avail = 0, n = 0;
         while (PeekNamedPipe(rd, nullptr, 0, nullptr, &avail, nullptr) && avail &&
-               ReadFile(rd, buf, std::min<DWORD>(avail, sizeof buf), &n, nullptr) && n)
-            r.out.append(buf, n);
+               ReadFile(rd, buf, std::min<DWORD>(avail, sizeof buf), &n, nullptr) && n) {
+            if (on_output) on_output(buf, n);
+            else r.out.append(buf, n);
+        }
     };
 
     for (;;) {

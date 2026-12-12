@@ -52,6 +52,9 @@ constexpr char find_headset[] = "find_headset";
 constexpr char enter_address[] = "enter_address";
 constexpr char open_guide[] = "open_guide";
 constexpr char supported[] = "headset_supported";  // hidden, remembered between launches
+constexpr char off_when_removed[] = "display_off_when_removed";
+constexpr char tell_steamvr[] = "report_wear_to_steamvr";
+constexpr char fan_boost[] = "fan_boost";
 }  // namespace key
 
 // values match the status dropdown in settingsschema.vrsettings
@@ -158,11 +161,15 @@ struct Config {
     bool enable = true;
     bool restore_on_exit = true;
     bool smooth = true;
+    bool off_when_removed = true;
+    bool tell_steamvr = true;
+    bool fan_boost = false;
 
     bool operator==(const Config& o) const {
         return ip == o.ip && port == o.port && auto_find == o.auto_find && reapply_seconds == o.reapply_seconds &&
                adb_path == o.adb_path && enable == o.enable && restore_on_exit == o.restore_on_exit &&
-               smooth == o.smooth;
+               smooth == o.smooth && off_when_removed == o.off_when_removed && tell_steamvr == o.tell_steamvr &&
+               fan_boost == o.fan_boost;
     }
     std::string Address() const { return ip.empty() ? "" : ip + ":" + std::to_string(port); }
 };
@@ -194,6 +201,7 @@ public:
 
         stop_ = false;
         worker_ = std::thread(&Provider::WorkerLoop, this);
+        wear_thread_ = std::thread(&Provider::WearLoop, this);
         return VRInitError_None;
     }
 
@@ -203,11 +211,21 @@ public:
             stop_ = true;
         }
         cv_.notify_all();
+        wear_cancel_ = true;
         if (worker_.joinable()) worker_.join();
+        if (wear_thread_.joinable()) wear_thread_.join();
         dialog_.Close();
 
         // put the headset back to normal so its own menus aren't dim
         // (with it off, the watcher keeps running so the level survives refresh changes)
+        if (!fan_for_.empty()) {
+            std::atomic<bool> no_cancel{false};
+            Adb adb(&no_cancel);
+            if (adb.Locate(cfg_.adb_path)) {
+                adb.StopFanBoost(fan_for_);
+                Log("stopped the fan boost");
+            }
+        }
         if (cfg_.restore_on_exit && !serial_.empty()) {
             std::atomic<bool> no_cancel{false};
             Adb adb(&no_cancel);
@@ -228,6 +246,7 @@ public:
 
         HandleSettings(now);
         SyncBrightness();
+        UpdateWear(now);
         WriteStatus();
         ApplyHmdProps();
     }
@@ -255,6 +274,9 @@ private:
         c.enable = GetBool(key::enable, true);
         c.restore_on_exit = GetBool(key::restore_on_exit, true);
         c.smooth = GetBool(key::smooth, true);
+        c.off_when_removed = GetBool(key::off_when_removed, true);
+        c.tell_steamvr = GetBool(key::tell_steamvr, true);
+        c.fan_boost = GetBool(key::fan_boost, false);
         return c;
     }
 
@@ -276,7 +298,8 @@ private:
             std::lock_guard<std::mutex> lk(m_);
             if (!(c == cfg_)) {
                 bool address_changed = c.ip != cfg_.ip || c.port != cfg_.port;
-                if (c.enable != cfg_.enable) want_apply_ = true;
+                if (c.enable != cfg_.enable || c.off_when_removed != cfg_.off_when_removed || c.fan_boost != cfg_.fan_boost)
+                    want_apply_ = true;
                 cfg_ = c;
                 if (address_changed) want_poll_ = true;
                 cv_.notify_all();
@@ -372,6 +395,50 @@ private:
         if (GetInt(key::status, INT_MIN) != s) VRSettings()->SetInt32(kSection, key::status, s);
     }
 
+    // the sensor flickers while the headset is being adjusted, so taking it off only counts
+    // once it has stayed off for a moment. putting it on counts straight away.
+    void UpdateWear(Clock::time_point now) {
+        bool worn;
+        bool tell;
+        {
+            std::lock_guard<std::mutex> lk(m_);
+            bool settled = now - raw_changed_at_ >= std::chrono::milliseconds(kOffDelayMs);
+            worn = raw_worn_ || !settled;
+            if (worn != worn_) {
+                worn_ = worn;
+                Log(worn ? "headset put on" : "headset taken off");
+                if (cfg_.off_when_removed) {
+                    want_apply_ = true;
+                    cv_.notify_all();
+                }
+            }
+            tell = cfg_.tell_steamvr;
+        }
+        if (prox_input_ != k_ulInvalidInputComponentHandle) {
+            bool report = worn || !tell;
+            if (report != prox_reported_) {
+                VRDriverInput()->UpdateBooleanComponent(prox_input_, report, 0);
+                prox_reported_ = report;
+            }
+        }
+    }
+
+    // gives the headset a face sensor input, which steamvr uses to tell whether it's being worn
+    void AddProximityInput(PropertyContainerHandle_t h) {
+        if (prox_tried_) return;
+        prox_tried_ = true;
+        EVRInputError e = VRDriverInput()->CreateBooleanComponent(h, "/proximity", &prox_input_);
+        if (e != VRInputError_None) {
+            prox_input_ = k_ulInvalidInputComponentHandle;
+            Log("couldn't add the face sensor to steamvr's headset (error %d)", (int)e);
+            return;
+        }
+        VRProperties()->SetBoolProperty(h, Prop_ContainsProximitySensor_Bool, true);
+        VRDriverInput()->UpdateBooleanComponent(prox_input_, true, 0);
+        prox_reported_ = true;
+        Log("added the face sensor to steamvr's headset");
+    }
+
     // marks the headset as supporting brightness, which makes steamvr show its slider
     void ApplyHmdProps() {
         bool want;
@@ -389,6 +456,13 @@ private:
         if (h == k_ulInvalidPropertyContainer) return;
         ETrackedPropertyError e = TrackedProp_Success;
         if (props->GetInt32Property(h, Prop_DeviceClass_Int32, &e) != TrackedDeviceClass_HMD) return;
+
+        bool tell;
+        {
+            std::lock_guard<std::mutex> lk(m_);
+            tell = cfg_.tell_steamvr && wear_seen_;
+        }
+        if (tell) AddProximityInput(h);
 
         bool has = props->GetBoolProperty(h, Prop_DisplaySupportsAnalogGain_Bool, &e);
         bool has_ok = e == TrackedProp_Success;
@@ -445,6 +519,7 @@ private:
     int Target(const Config& cfg) {
         if (!cfg.enable) return 100;
         std::lock_guard<std::mutex> lk(m_);
+        if (cfg.off_when_removed && !worn_) return 0;
         return want_percent_;
     }
 
@@ -465,6 +540,17 @@ private:
             adb.StopWatcher(watcher_for_);
             watcher_for_.clear();
         }
+
+        if (cfg.fan_boost && fan_for_ != serial) {
+            if (adb.StartFanBoost(serial)) {
+                fan_for_ = serial;
+                Log("started the fan boost");
+            }
+        } else if (!cfg.fan_boost && !fan_for_.empty()) {
+            adb.StopFanBoost(fan_for_);
+            fan_for_.clear();
+            Log("stopped the fan boost");
+        }
         return true;
     }
 
@@ -483,6 +569,10 @@ private:
         {
             std::lock_guard<std::mutex> lk(m_);
             supported_ = true;
+            if (wear_serial_ != serial) {
+                wear_serial_ = serial;
+                wear_cancel_ = true;  // listen to the new one
+            }
         }
         SetStatus(cfg.enable ? Status::Active : Status::Off);
         return p;
@@ -518,7 +608,7 @@ private:
         }
 
         // nothing to undo while it's off and we never changed it
-        if (!cfg.enable && (sent_percent_ == 100 || sent_percent_ < 0)) {
+        if (!cfg.enable && (sent_percent_ == 100 || sent_percent_ < 0) && !cfg.fan_boost && fan_for_.empty()) {
             SetStatus(Status::Off);
             return;
         }
@@ -628,6 +718,7 @@ private:
             if (do_find) {
                 serial_.clear();  // look again from scratch
                 watcher_for_.clear();
+                fan_for_.clear();
                 Find(adb, cfg);
             } else {
                 Poll(adb, cfg);
@@ -638,6 +729,33 @@ private:
             next_poll = Clock::now() + std::chrono::seconds(cfg_.reapply_seconds);
         }
     }
+
+    // follows the face sensor on whichever headset the worker is using
+    void WearLoop() {
+        while (!stop_) {
+            std::string serial, adb_path;
+            {
+                std::unique_lock<std::mutex> lk(m_);
+                cv_.wait_for(lk, std::chrono::seconds(2), [this] { return stop_.load(); });
+                if (stop_) break;
+                serial = wear_serial_;
+                adb_path = cfg_.adb_path;
+                wear_cancel_ = false;
+            }
+            if (serial.empty()) continue;
+
+            Adb adb(&wear_cancel_);
+            if (!adb.Locate(adb_path)) continue;
+            adb.WatchWear(serial, [this](bool worn) {
+                std::lock_guard<std::mutex> lk(m_);
+                if (worn != raw_worn_) raw_changed_at_ = Clock::now();
+                raw_worn_ = worn;
+                wear_seen_ = true;
+            }, &wear_cancel_);
+        }
+    }
+
+    static constexpr int kOffDelayMs = 1500;
 
     // shared between threads, guarded by m_
     std::mutex m_;
@@ -650,12 +768,20 @@ private:
     bool saved_supported_ = false;
     std::optional<std::pair<std::string, int>> new_address_;
     bool want_find_ = false, want_poll_ = false, want_apply_ = false, find_running_ = false;
+    bool raw_worn_ = true;   // what the sensor said last
+    bool worn_ = true;       // after the short wait for taking it off
+    bool wear_seen_ = false;
+    Clock::time_point raw_changed_at_{};
+    std::string wear_serial_;
+    std::atomic<bool> wear_cancel_{false};
 
     // main thread only
     Clock::time_point next_tick_{};
     float last_gain_ = 1.0f;
     int last_level_ = 100;
     bool props_written_ = false;
+    VRInputComponentHandle_t prox_input_ = k_ulInvalidInputComponentHandle;
+    bool prox_tried_ = false, prox_reported_ = false;
     bool find_pending_ = false, enter_handled_ = false, guide_handled_ = false;
     Clock::time_point find_reset_after_{}, enter_reset_after_{}, guide_reset_after_{};
     AddressDialog dialog_;
@@ -664,8 +790,10 @@ private:
     std::string located_for_;
     std::string serial_;       // the headset that worked last
     std::string watcher_for_;  // the headset the watcher script runs on
+    std::string fan_for_;      // the headset the fan boost runs on
     int sent_percent_ = -1;  // last level the headset accepted
     std::thread worker_;
+    std::thread wear_thread_;
 };
 
 Provider g_provider;

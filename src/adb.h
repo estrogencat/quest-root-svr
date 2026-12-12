@@ -47,12 +47,24 @@ public:
     bool StartWatcher(const std::string& serial);
     void StopWatcher(const std::string& serial);
 
+    // runs the fan at full power, past its normal limit, until stopped or the headset restarts
+    bool StartFanBoost(const std::string& serial);
+    void StopFanBoost(const std::string& serial);
+
+    // follows the face sensor through the headset's log, which works without root.
+    // calls on_change(worn) with the last known state first, then on every change, until the
+    // connection drops or cancel becomes true.
+    void WatchWear(const std::string& serial, const std::function<void(bool)>& on_change,
+                   const std::atomic<bool>* cancel);
+
     // the headset's wifi address, read while it's plugged in by usb
     std::string WifiIp(const std::string& serial);
     bool EnableWireless(const std::string& serial, int port);
 
 private:
     ProcResult Run(const std::string& args, DWORD timeout_ms = 10000);
+    bool RunScript(const std::string& serial, const char* script, const std::string& remote);
+    void KillScript(const std::string& serial, const std::string& pidfile);
 
     std::wstring path_;
     const std::atomic<bool>* cancel_;

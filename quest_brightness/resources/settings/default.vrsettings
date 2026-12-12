@@ -12,6 +12,9 @@
 		"find_headset": false,
 		"enter_address": false,
 		"open_guide": false,
-		"smooth_changes": true
+		"smooth_changes": true,
+		"display_off_when_removed": true,
+		"report_wear_to_steamvr": true,
+		"fan_boost": false
 	}
 }

@@ -19,6 +19,8 @@ This add-on dims the actual backlight, all the way down to 1% of full brightness
 - The slider is spaced so every step looks like about the same change.
 - It stays dim when your refresh rate changes, like when Virtual Desktop switches between desktop mode and VR mode.
 - It can set your headset back to normal brightness when you close SteamVR, so the Quest's own menus aren't dim.
+- It can turn the screen off while you're not wearing the headset, and tell SteamVR and your games when you take it off, like an Index does. This works even if you've turned off the Quest's own sleep-when-removed setting.
+- It can run the headset's fan at full speed while SteamVR is open, faster than the Quest normally lets it go.
 
 Nothing is changed permanently. If you restart your headset, it goes back to normal brightness.
 
@@ -89,6 +91,9 @@ You'll find these in **SteamVR Settings → Quest Headset Brightness**.
 | **Control Brightness** | Turn this off to put your headset back to normal brightness and hide SteamVR's brightness slider. |
 | **Brightness** | How bright your screen is, from the dimmest the backlight can go up to full. It's the same as SteamVR's Display Brightness. |
 | **Smooth Changes** | Fades between brightness levels instead of jumping straight to the new one. |
+| **Screen Off When Taken Off** | Turns the screen off while you're not wearing the headset, and fades it back in when you put it on. |
+| **Tell SteamVR When It's Taken Off** | Lets SteamVR and your games know when you take the headset off, so they can pause and SteamVR's own idle settings work. |
+| **Fan Boost** | Runs the fan at full speed (about 10,000 rpm) while SteamVR is open. It's louder, but keeps the headset cooler. It goes back to normal when SteamVR closes. Off unless you turn it on. |
 | **Reset When SteamVR Closes** | Sets your headset back to normal brightness when you close SteamVR. |
 | **Find Headset** | If your headset is plugged in with USB, it switches it to wireless and saves its address. If not, it looks for your headset on your network. |
 | **Enter Address Manually** | Opens a window on your desktop where you can type in the IP address and port yourself. The port is 5555 unless you changed it. |
@@ -114,16 +119,18 @@ The buttons that open things (like **Enter Address Manually**) open on your PC's
 
 **It flashes bright for a moment sometimes.** That's normal when your refresh rate changes. The add-on sets the brightness back within about a fifth of a second.
 
+**The screen turns off while I'm wearing it.** The face sensor between the lenses might be blocked or not seeing your face, for example with some third-party facial interfaces. Turn off **Screen Off When Taken Off**.
+
 **I want normal brightness back right now.** Turn off **Control Brightness**, or restart your headset.
 
 ## Uninstalling
 
 Double-click `uninstall.cmd`, restart SteamVR, then delete the folder.
 
-The add-on also leaves a small helper script on your headset. Restarting your headset stops it, and if you want it gone completely, run this with your headset connected:
+The add-on also leaves small helper scripts on your headset. Restarting your headset stops them, and if you want them gone completely, run this with your headset connected:
 
 ```
-adb shell rm /data/local/tmp/quest_brightness_watch.sh /data/local/tmp/quest_brightness.pid
+adb shell rm /data/local/tmp/quest_brightness_watch.sh /data/local/tmp/quest_brightness.pid /data/local/tmp/quest_fan_boost.sh /data/local/tmp/quest_fan.pid
 ```
 
 ## Building from source
@@ -157,6 +164,10 @@ Command 48 is `SetDisplayBrightnessScale`. It was found by disassembling the dis
 The add-on marks the Virtual Desktop headset as supporting analog gain (`Prop_DisplaySupportsAnalogGain_Bool` and the min/max gain properties), which makes SteamVR show its own brightness slider. It watches `steamvr/analogGain` and sends the matching percentage over ADB. Fades run as one shell loop on the headset, so they only take one trip over Wi-Fi.
 
 The kernel re-sends the unscaled level whenever the refresh rate changes (`dsi_display_dfps_update`). The scale itself survives, so a small script on the headset (`/data/local/tmp/quest_brightness_watch.sh`) watches the flash length in `/sys/class/drm/sde-crtc-*/backlight_timing`. When it changes, the script writes the backlight's own value back to `/sys/class/backlight/panel0-backlight/brightness`, which makes the kernel apply the scale again.
+
+The Quest's face sensor is handled by the headset's helper chip, which only reports "on" or "off". When the Quest's sleep setting is turned off, Meta's power service ignores it, but the sensor service still logs every change (`SensorService: Received Powerstate PROX_ON` / `PROX_OFF`). The add-on follows those lines with `adb logcat`, which doesn't need root. Taking the headset off only counts after a second and a half, so adjusting it doesn't blank the screen. The add-on also adds a `/proximity` input to the headset, which is what SteamVR uses to know whether a headset is being worn.
+
+The fan driver limits the fan to the `max-rpm` in the device tree (7000), and pulls it back down within a few seconds if anything goes past it. Fan Boost runs a small script (`/data/local/tmp/quest_fan_boost.sh`) that writes full power (255) to the fan's `pwm` file every half second, which keeps it at about 10,000 rpm. When the script stops, the driver takes over again.
 
 Nothing on the headset's system partitions is touched, and everything resets when the headset restarts.
 

@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <optional>
 #include <sstream>
 
 static bool FileExists(const std::wstring& p) {
@@ -125,14 +126,16 @@ bool Adb::SetBrightness(const std::string& serial, int percent) {
 }
 
 bool Adb::FadeBrightness(const std::string& serial, int from, int to) {
-    if (from < 1 || from == to) return SetBrightness(serial, to);
+    if (from < 0 || from == to) return SetBrightness(serial, to);
 
-    // equal ratios between steps, since eyes notice brightness changes in proportion
+    // equal ratios between steps, since eyes notice brightness changes in proportion.
+    // 0 is off, so fades to or from it run through 1.
+    int a = std::max(from, 1), b = std::max(to, 1);
     std::string steps;
-    int n = std::min(12, std::abs(to - from));
+    int n = std::min(12, std::abs(b - a));
     int last = from;
     for (int i = 1; i < n; i++) {
-        int p = (int)std::lround(from * std::pow((double)to / from, (double)i / n));
+        int p = (int)std::lround(a * std::pow((double)b / a, (double)i / n));
         if (p == last || p == to) continue;
         steps += " " + std::to_string(p);
         last = p;
@@ -145,6 +148,37 @@ bool Adb::FadeBrightness(const std::string& serial, int from, int to) {
                            std::to_string(to) + "'\"",
                        10000);
     return r.out.find("Result: Parcel") != std::string::npos;
+}
+
+static std::optional<bool> ParseWear(const std::string& line) {
+    if (line.find("Powerstate PROX_ON") != std::string::npos) return true;
+    if (line.find("Powerstate PROX_OFF") != std::string::npos) return false;
+    return std::nullopt;
+}
+
+void Adb::WatchWear(const std::string& serial, const std::function<void(bool)>& on_change,
+                    const std::atomic<bool>* cancel) {
+    if (path_.empty()) return;
+
+    // the state before we started listening, from what's still in the log
+    ProcResult r = RunHidden(path_, Widen("-s " + serial + " shell logcat -d -s SensorService:D"), 10000, cancel);
+    std::optional<bool> worn;
+    std::istringstream in(r.out);
+    std::string line;
+    while (std::getline(in, line))
+        if (auto w = ParseWear(line)) worn = w;
+    on_change(worn.value_or(true));  // nothing in the log, so assume it's on
+
+    std::string pending;
+    RunHidden(path_, Widen("-s " + serial + " shell logcat -T 1 -s SensorService:D"), INFINITE, cancel,
+              [&](const char* data, size_t n) {
+                  pending.append(data, n);
+                  size_t nl;
+                  while ((nl = pending.find('\n')) != std::string::npos) {
+                      if (auto w = ParseWear(pending.substr(0, nl))) on_change(*w);
+                      pending.erase(0, nl + 1);
+                  }
+              });
 }
 
 // the kernel re-sends the unscaled backlight level on every refresh rate change. the scale itself
@@ -174,34 +208,49 @@ done
 )SH";
 static const char kWatcherPath[] = "/data/local/tmp/quest_brightness_watch.sh";
 
-bool Adb::StartWatcher(const std::string& serial) {
+// the driver's own speed control pulls the fan back down to its 7000 rpm limit within a few
+// seconds, so this keeps writing full power straight to it. that runs it at about 10000 rpm.
+static const char kFanScript[] = R"SH(#!/system/bin/sh
+pidf=/data/local/tmp/quest_fan.pid
+if [ -f $pidf ] && grep -q quest_fan /proc/$(cat $pidf)/cmdline 2>/dev/null; then exit 0; fi
+p=
+for h in /sys/class/hwmon/hwmon*; do [ "$(cat $h/name 2>/dev/null)" = pwmfan ] && p=$h/pwm; done
+[ -n "$p" ] || exit 1
+echo $$ > $pidf
+while :; do echo 255 > $p; sleep 0.5; done
+)SH";
+static const char kFanPath[] = "/data/local/tmp/quest_fan_boost.sh";
+
+bool Adb::RunScript(const std::string& serial, const char* script, const std::string& remote) {
     wchar_t dir[MAX_PATH];
     if (!GetTempPathW(MAX_PATH, dir)) return false;
-    std::wstring local = std::wstring(dir) + L"quest_brightness_watch.sh";
+    std::wstring local = std::wstring(dir) + Widen(remote.substr(remote.rfind('/') + 1));
     HANDLE h = CreateFileW(local.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) return false;
     DWORD wrote = 0;
-    BOOL ok = WriteFile(h, kWatcherScript, (DWORD)strlen(kWatcherScript), &wrote, nullptr);
+    BOOL ok = WriteFile(h, script, (DWORD)strlen(script), &wrote, nullptr);
     CloseHandle(h);
     if (!ok) return false;
 
     // pushed under another name and renamed, so a copy that's already running isn't disturbed
-    std::string tmp = std::string(kWatcherPath) + ".new";
+    std::string tmp = remote + ".new";
     ProcResult r = Run("-s " + serial + " push \"" + Narrow(local) + "\" " + tmp, 8000);
     DeleteFileW(local.c_str());
     if (r.out.find("pushed") == std::string::npos) return false;
-    r = Run("-s " + serial + " shell \"su -c 'mv " + tmp + " " + kWatcherPath + " && nohup sh " + kWatcherPath +
+    r = Run("-s " + serial + " shell \"su -c 'mv " + tmp + " " + remote + " && nohup sh " + remote +
                 " >/dev/null 2>&1 &'\"",
             8000);
     return r.ran && !r.timed_out;
 }
 
-void Adb::StopWatcher(const std::string& serial) {
-    Run("-s " + serial +
-            " shell \"su -c 'kill $(cat /data/local/tmp/quest_brightness.pid) 2>/dev/null; rm -f "
-            "/data/local/tmp/quest_brightness.pid'\"",
-        8000);
+void Adb::KillScript(const std::string& serial, const std::string& pidfile) {
+    Run("-s " + serial + " shell \"su -c 'kill $(cat " + pidfile + ") 2>/dev/null; rm -f " + pidfile + "'\"", 8000);
 }
+
+bool Adb::StartWatcher(const std::string& serial) { return RunScript(serial, kWatcherScript, kWatcherPath); }
+void Adb::StopWatcher(const std::string& serial) { KillScript(serial, "/data/local/tmp/quest_brightness.pid"); }
+bool Adb::StartFanBoost(const std::string& serial) { return RunScript(serial, kFanScript, kFanPath); }
+void Adb::StopFanBoost(const std::string& serial) { KillScript(serial, "/data/local/tmp/quest_fan.pid"); }
 
 std::string Adb::WifiIp(const std::string& serial) {
     ProcResult r = Run("-s " + serial + " shell ip -f inet addr show wlan0", 5000);

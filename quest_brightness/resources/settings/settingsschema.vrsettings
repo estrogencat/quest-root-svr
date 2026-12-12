@@ -95,6 +95,33 @@
 				"off_label": "Off"
 			},
 			{
+				"name": "/settings/driver_quest_brightness/display_off_when_removed",
+				"control": "toggle",
+				"type": "bool",
+				"label": "Screen Off When Taken Off",
+				"text": "Turns your headset's screen off while you're not wearing it, and back on when you put it on. Works even with the Quest's own sleep setting turned off.",
+				"on_label": "On",
+				"off_label": "Off"
+			},
+			{
+				"name": "/settings/driver_quest_brightness/report_wear_to_steamvr",
+				"control": "toggle",
+				"type": "bool",
+				"label": "Tell SteamVR When It's Taken Off",
+				"text": "Lets SteamVR and your games know when you take your headset off, like an Index does, so they can pause.",
+				"on_label": "On",
+				"off_label": "Off"
+			},
+			{
+				"name": "/settings/driver_quest_brightness/fan_boost",
+				"control": "toggle",
+				"type": "bool",
+				"label": "Fan Boost",
+				"text": "Runs your headset's fan at full speed while SteamVR is open, faster than the Quest normally lets it go. It's louder, but keeps the headset cooler. It goes back to normal when SteamVR closes.",
+				"on_label": "On",
+				"off_label": "Off"
+			},
+			{
 				"name": "/settings/driver_quest_brightness/restore_on_exit",
 				"control": "toggle",
 				"type": "bool",
