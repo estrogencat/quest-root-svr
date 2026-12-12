@@ -117,16 +117,24 @@ Probe Adb::Check(const std::string& serial) {
     return Probe::Ok;
 }
 
-bool Adb::SetBrightness(const std::string& serial, int percent) {
+// while the screen is off for being taken off, this file holds the level to go back to
+static const char kScreenOffMarker[] = "/data/local/tmp/quest_screen_off";
+
+static std::string MarkerCmd(int to, int restore_to) {
+    if (to > 0) return std::string("; rm -f ") + kScreenOffMarker;
+    return "; echo " + std::to_string(std::clamp(restore_to, 1, 100)) + " > " + kScreenOffMarker;
+}
+
+bool Adb::SetBrightness(const std::string& serial, int percent, int restore_to) {
     // display.qservice call 48 is SetDisplayBrightnessScale(display, percent)
     ProcResult r = Run("-s " + serial + " shell \"su -c 'vndservice call display.qservice 48 i32 0 i32 " +
-                           std::to_string(percent) + "'\"",
+                           std::to_string(percent) + MarkerCmd(percent, restore_to) + "'\"",
                        8000);
     return r.out.find("Result: Parcel") != std::string::npos;
 }
 
-bool Adb::FadeBrightness(const std::string& serial, int from, int to) {
-    if (from < 0 || from == to) return SetBrightness(serial, to);
+bool Adb::FadeBrightness(const std::string& serial, int from, int to, int restore_to) {
+    if (from < 0 || from == to) return SetBrightness(serial, to, restore_to);
 
     // equal ratios between steps, since eyes notice brightness changes in proportion.
     // 0 is off, so fades to or from it run through 1.
@@ -140,12 +148,12 @@ bool Adb::FadeBrightness(const std::string& serial, int from, int to) {
         steps += " " + std::to_string(p);
         last = p;
     }
-    if (steps.empty()) return SetBrightness(serial, to);
+    if (steps.empty()) return SetBrightness(serial, to, restore_to);
 
     ProcResult r = Run("-s " + serial + " shell \"su -c 'for p in" + steps +
                            "; do vndservice call display.qservice 48 i32 0 i32 $p >/dev/null; sleep 0.025; done; "
                            "vndservice call display.qservice 48 i32 0 i32 " +
-                           std::to_string(to) + "'\"",
+                           std::to_string(to) + MarkerCmd(to, restore_to) + "'\"",
                        10000);
     return r.out.find("Result: Parcel") != std::string::npos;
 }
@@ -188,8 +196,27 @@ pidf=/data/local/tmp/quest_brightness.pid
 if [ -f $pidf ] && grep -q quest_brightness /proc/$(cat $pidf)/cmdline 2>/dev/null; then exit 0; fi
 echo $$ > $pidf
 b=/sys/class/backlight/panel0-backlight/brightness
+m=/data/local/tmp/quest_screen_off
 last=
+n=0
+on=0
 while :; do
+  # the screen was turned off for being taken off. if it's been worn again for a few seconds and
+  # nothing turned it back on, steamvr isn't around anymore, so do it here.
+  n=$((n+1))
+  if [ -f $m ] && [ $((n % 5)) = 0 ]; then
+    case "$(logcat -d -s SensorService:D 2>/dev/null | grep Powerstate | tail -n 1)" in
+      *PROX_ON*) on=$((on+1));;
+      *) on=0;;
+    esac
+    if [ $on -ge 3 ]; then
+      vndservice call display.qservice 48 i32 0 i32 $(cat $m) >/dev/null
+      rm -f $m
+      on=0
+    fi
+  elif [ ! -f $m ]; then
+    on=0
+  fi
   f=
   for c in /sys/class/drm/sde-crtc-*/backlight_timing; do
     case "$(cat $c 2>/dev/null)" in 0,*|"") ;; *) f=$c; break;; esac
@@ -247,7 +274,11 @@ void Adb::KillScript(const std::string& serial, const std::string& pidfile) {
     Run("-s " + serial + " shell \"su -c 'kill $(cat " + pidfile + ") 2>/dev/null; rm -f " + pidfile + "'\"", 8000);
 }
 
-bool Adb::StartWatcher(const std::string& serial) { return RunScript(serial, kWatcherScript, kWatcherPath); }
+// replaces any copy left running from before, so an updated script takes over
+bool Adb::StartWatcher(const std::string& serial) {
+    StopWatcher(serial);
+    return RunScript(serial, kWatcherScript, kWatcherPath);
+}
 void Adb::StopWatcher(const std::string& serial) { KillScript(serial, "/data/local/tmp/quest_brightness.pid"); }
 bool Adb::StartFanBoost(const std::string& serial) { return RunScript(serial, kFanScript, kFanPath); }
 void Adb::StopFanBoost(const std::string& serial) { KillScript(serial, "/data/local/tmp/quest_fan.pid"); }

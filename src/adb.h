@@ -37,13 +37,14 @@ public:
     bool IsQuest(const std::string& serial);
     Probe Check(const std::string& serial);
 
-    // sets the backlight scale, 0-100. 0 turns the backlight off.
-    bool SetBrightness(const std::string& serial, int percent);
+    // sets the backlight scale, 0-100. 0 turns the backlight off; restore_to is the level the
+    // headset puts back by itself if it's worn again while steamvr isn't around to do it.
+    bool SetBrightness(const std::string& serial, int percent, int restore_to = 100);
     // fades from one level to another in small steps, all on the headset
-    bool FadeBrightness(const std::string& serial, int from, int to);
+    bool FadeBrightness(const std::string& serial, int from, int to, int restore_to = 100);
 
     // a small script on the headset that puts the brightness back after refresh rate changes.
-    // starting it again while it's running does nothing.
+    // starting it replaces a copy that's already running.
     bool StartWatcher(const std::string& serial);
     void StopWatcher(const std::string& serial);
 

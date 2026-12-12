@@ -226,12 +226,15 @@ public:
                 Log("stopped the fan boost");
             }
         }
-        if (cfg_.restore_on_exit && !serial_.empty()) {
+        // the screen is always turned back on if it was off for being taken off
+        bool screen_off = sent_percent_ == 0;
+        if ((cfg_.restore_on_exit || screen_off) && !serial_.empty()) {
             std::atomic<bool> no_cancel{false};
             Adb adb(&no_cancel);
             if (adb.Locate(cfg_.adb_path)) {
-                if (!watcher_for_.empty()) adb.StopWatcher(watcher_for_);
-                if (sent_percent_ != 100 && adb.SetBrightness(serial_, 100)) Log("set the headset back to 100%%");
+                int to = cfg_.restore_on_exit ? 100 : std::max(want_percent_, 1);
+                if (cfg_.restore_on_exit && !watcher_for_.empty()) adb.StopWatcher(watcher_for_);
+                if (sent_percent_ != to && adb.SetBrightness(serial_, to)) Log("set the headset back to %d%%", to);
             }
         }
         VR_CLEANUP_SERVER_DRIVER_CONTEXT();
@@ -525,8 +528,13 @@ private:
 
     bool Send(Adb& adb, const std::string& serial, int pct, const Config& cfg) {
         bool enable = cfg.enable;
-        bool ok = cfg.smooth && serial == serial_ ? adb.FadeBrightness(serial, sent_percent_, pct)
-                                                   : adb.SetBrightness(serial, pct);
+        int restore_to;
+        {
+            std::lock_guard<std::mutex> lk(m_);
+            restore_to = want_percent_;
+        }
+        bool ok = cfg.smooth && serial == serial_ ? adb.FadeBrightness(serial, sent_percent_, pct, restore_to)
+                                                   : adb.SetBrightness(serial, pct, restore_to);
         if (!ok) return false;
         if (pct != sent_percent_) Log("set brightness to %d%%", pct);
         sent_percent_ = pct;
