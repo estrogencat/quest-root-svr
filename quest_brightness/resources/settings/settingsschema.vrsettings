@@ -1,0 +1,169 @@
+[
+	{
+		"title": "Quest Headset Brightness",
+		"show_without_hmd": true,
+		"values": [
+			{
+				"name": "/settings/driver_quest_brightness/status",
+				"control": "select",
+				"type": "int",
+				"label": "Status",
+				"text": "Filled in automatically. Changing it does nothing.",
+				"options": [
+					{
+						"value": 0,
+						"label": "Starting up"
+					},
+					{
+						"value": 1,
+						"label": "Searching"
+					},
+					{
+						"value": 2,
+						"label": "Connected"
+					},
+					{
+						"value": 3,
+						"label": "Turned off"
+					},
+					{
+						"value": 4,
+						"label": "ADB not installed"
+					},
+					{
+						"value": 5,
+						"label": "Allow USB debugging"
+					},
+					{
+						"value": 6,
+						"label": "Can't reach headset"
+					},
+					{
+						"value": 7,
+						"label": "Not set up yet"
+					},
+					{
+						"value": 8,
+						"label": "Headset not on Wi-Fi"
+					},
+					{
+						"value": 9,
+						"label": "Wireless setup failed"
+					},
+					{
+						"value": 10,
+						"label": "Headset not found"
+					},
+					{
+						"value": 11,
+						"label": "Root access needed"
+					},
+					{
+						"value": 12,
+						"label": "Headset not supported"
+					}
+				]
+			},
+			{
+				"name": "/settings/driver_quest_brightness/control_brightness",
+				"control": "toggle",
+				"type": "bool",
+				"label": "Control Brightness",
+				"text": "Lets you turn your headset's screen down further than the Quest normally allows, using Display Brightness in SteamVR's video settings.",
+				"on_label": "On",
+				"off_label": "Off"
+			},
+			{
+				"name": "/settings/driver_quest_brightness/brightness",
+				"control": "slider",
+				"type": "int",
+				"label": "Brightness",
+				"title": "How bright your headset's screen is. Each step looks about the same change, from the lowest the backlight can go up to full. This is the same as Display Brightness in SteamVR's video settings and quick settings.",
+				"min": 1,
+				"max": 100,
+				"step": 1,
+				"minLabel": "Dimmest",
+				"maxLabel": "Full"
+			},
+			{
+				"name": "/settings/driver_quest_brightness/smooth_changes",
+				"control": "toggle",
+				"type": "bool",
+				"label": "Smooth Changes",
+				"text": "Fades between brightness levels instead of jumping straight to the new one, so it's easier on your eyes.",
+				"on_label": "On",
+				"off_label": "Off"
+			},
+			{
+				"name": "/settings/driver_quest_brightness/restore_on_exit",
+				"control": "toggle",
+				"type": "bool",
+				"label": "Reset When SteamVR Closes",
+				"text": "Sets your headset back to normal brightness when you close SteamVR, so its own menus aren't dim.",
+				"on_label": "On",
+				"off_label": "Off"
+			},
+			{
+				"name": "/settings/driver_quest_brightness/find_headset",
+				"control": "toggle",
+				"type": "bool",
+				"label": "Find Headset",
+				"text": "Sets up a wireless connection if your headset is plugged in with a USB cable. Otherwise, it looks for your headset on your network.",
+				"on_label": "Searching",
+				"off_label": "Start"
+			},
+			{
+				"name": "/settings/driver_quest_brightness/enter_address",
+				"control": "toggle",
+				"type": "bool",
+				"label": "Enter Address Manually",
+				"text": "Opens a window on your desktop where you can type in your headset's IP address and port.",
+				"on_label": "Opening",
+				"off_label": "Open"
+			},
+			{
+				"name": "/settings/driver_quest_brightness/open_guide",
+				"control": "toggle",
+				"type": "bool",
+				"label": "Setup Guide",
+				"text": "Opens a step-by-step guide on your desktop for connecting your headset over Wi-Fi.",
+				"on_label": "Opening",
+				"off_label": "Open"
+			},
+			{
+				"name": "/settings/driver_quest_brightness/auto_find",
+				"control": "toggle",
+				"type": "bool",
+				"label": "Follow Virtual Desktop",
+				"text": "If your headset's address changes, find it again using Virtual Desktop's connection.",
+				"on_label": "On",
+				"off_label": "Off"
+			},
+			{
+				"name": "/settings/driver_quest_brightness/reapply_seconds",
+				"control": "select",
+				"type": "int",
+				"label": "Check Brightness Every",
+				"text": "Your headset can go back to normal brightness after it sleeps, so this sets it again every so often.",
+				"options": [
+					{
+						"value": 5,
+						"label": "5 seconds"
+					},
+					{
+						"value": 15,
+						"label": "15 seconds"
+					},
+					{
+						"value": 30,
+						"label": "30 seconds"
+					},
+					{
+						"value": 60,
+						"label": "1 minute"
+					}
+				]
+			}
+		]
+	}
+]

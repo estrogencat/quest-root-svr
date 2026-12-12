@@ -1,0 +1,17 @@
+{
+	"driver_quest_brightness": {
+		"control_brightness": true,
+		"status": 0,
+		"brightness": 100,
+		"restore_on_exit": true,
+		"headset_ip": "",
+		"port": 5555,
+		"auto_find": true,
+		"reapply_seconds": 15,
+		"adb_path": "adb",
+		"find_headset": false,
+		"enter_address": false,
+		"open_guide": false,
+		"smooth_changes": true
+	}
+}
