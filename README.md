@@ -20,8 +20,12 @@ This add-on dims the actual backlight, all the way down to 1% of full brightness
 - It stays dim when your refresh rate changes, like when Virtual Desktop switches between desktop mode and VR mode.
 - It can set your headset back to normal brightness when you close SteamVR, so the Quest's own menus aren't dim.
 - It can turn the screen off while you're not wearing the headset, and tell SteamVR and your games when you take it off, like an Index does. This works even if you've turned off the Quest's own sleep-when-removed setting.
-- It can run the headset's fan at full speed while SteamVR is open, faster than the Quest normally lets it go.
+- It can run the headset's fan faster than the Quest normally lets it go while SteamVR is open, and turn that on by itself when the headset gets hot.
+- It shows how hot your headset is, and whether it's slowing itself down to cool off.
+- It sets SteamVR's play area to your Quest's Guardian, so you only draw it once.
+- It can turn on your Quest's Night display (a warmer picture) from SteamVR.
 - It can show your surroundings in SteamVR's Room View, using all four of the headset's cameras, like the Quest's own passthrough. See [Camera Passthrough](#camera-passthrough).
+- It can let you use hand tracking on one hand while holding a controller in the other, and show hands instead of controllers for Virtual Desktop's tracked hands. See [Hand Tracking](#hand-tracking).
 
 Nothing is changed permanently. If you restart your headset, it goes back to normal brightness.
 
@@ -89,14 +93,23 @@ You'll find these in **SteamVR Settings → Quest Root Tools**.
 | Setting | What it does |
 | --- | --- |
 | **Status** | Whether it's connected, or what's stopping it from working. |
+| **Headset Heat** | Whether your headset is slowing itself down to cool off, which can make the picture stutter. |
+| **Headset Temperature** | How hot your headset's processor is. Around 70–85 °C is normal while streaming. |
 | **Control Brightness** | Turn this off to put your headset back to normal brightness and hide SteamVR's brightness slider. |
 | **Brightness** | How bright your screen is, from the dimmest the backlight can go up to full. It's the same as SteamVR's Display Brightness. |
+| **Night Display** | Makes the picture warmer. It's the same as Night display in your Quest's quick settings, and they stay in step. Needs root. (SteamVR's own Night Mode doesn't work through Virtual Desktop, so use this instead.) |
+| **Night Display Warmth** | How warm Night Display makes the picture. |
 | **Smooth Changes** | Fades between brightness levels instead of jumping straight to the new one. |
 | **Screen Off When Taken Off** | Turns the screen off while you're not wearing the headset, and fades it back in when you put it on. |
 | **Tell SteamVR When It's Taken Off** | Lets SteamVR and your games know when you take the headset off, so they can pause and SteamVR's own idle settings work. |
 | **Camera Passthrough** | Lets you see around you in SteamVR's Room View, using the headset's cameras. Quest 2 only for now. Off unless you turn it on. See [Camera Passthrough](#camera-passthrough). |
 | **Passthrough Timing** | How far back in time the cameras' pictures are assumed to be taken. If Room View smears or wobbles when you move your head, try changing this until it feels steadiest. |
-| **Fan Boost** | Runs the fan at full speed (about 10,000 rpm) while SteamVR is open. It's louder, but keeps the headset cooler. It goes back to normal when SteamVR closes. Off unless you turn it on. |
+| **Fan Boost** | Runs the fan faster than normal (at **Fan Speed**) while SteamVR is open. It's louder, but keeps the headset cooler. It goes back to normal when SteamVR closes. Off unless you turn it on. |
+| **Fan Speed** | How fast Fan Boost runs the fan, from 40% to 100% (about 10,000 rpm). If the headset wants the fan faster on its own, it still gets it. |
+| **Boost Fan When Hot** | Turns Fan Boost on by itself while your headset is slowing down to cool off, and back off once it's cooled down. |
+| **Use Guardian as Play Area** | Sets SteamVR's play area and chaperone to your Guardian. See [Guardian as Play Area](#guardian-as-play-area). |
+| **One Hand, One Controller** | Lets you use hand tracking on one hand while holding a controller in the other. Needs root. Off unless you turn it on. See [Hand Tracking](#hand-tracking). |
+| **Hand Models** | Shows a hand instead of a controller for Virtual Desktop's tracked hands. Needs root. Off unless you turn it on. See [Hand Tracking](#hand-tracking). |
 | **Reset When SteamVR Closes** | Sets your headset back to normal brightness when you close SteamVR. |
 | **Find Headset** | If your headset is plugged in with USB, it switches it to wireless and saves its address. If not, it looks for your headset on your network. |
 | **Enter Address Manually** | Opens a window on your desktop where you can type in the IP address and port yourself. The port is 5555 unless you changed it. |
@@ -107,6 +120,26 @@ You'll find these in **SteamVR Settings → Quest Root Tools**.
 **Status** is filled in by the add-on, so changing it yourself doesn't do anything.
 
 The buttons that open things (like **Enter Address Manually**) open on your PC's desktop. If you're in VR, you can see them through Virtual Desktop's desktop view.
+
+## Guardian as Play Area
+
+Virtual Desktop gives SteamVR a placeholder play area, so SteamVR's chaperone doesn't match your Guardian. With **Use Guardian as Play Area** on (it is unless you turn it off), the add-on sets SteamVR's play area and chaperone to your Guardian's exact shape, and keeps it up to date when you redraw your Guardian or recenter.
+
+It needs you to hold your head still for a moment to line things up, so it might take a few seconds after you put the headset on. Without root, it uses the rectangle inside your Guardian instead of its exact shape.
+
+## Hand Tracking
+
+Both of these only work through Virtual Desktop, and need root and hand tracking turned on in Virtual Desktop's settings.
+
+**One Hand, One Controller** lets you put one controller down and use that hand with hand tracking, while still holding the other controller. Virtual Desktop already has this mode built in, but only offers it on headsets it thinks support it, so it doesn't show up on a Quest 2 even when root makes it work. The add-on turns it on for you.
+
+- Virtual Desktop restarts on your headset when you change this setting, so your stream drops for a few seconds.
+- Virtual Desktop turns off its body tracking while this is on, since the headset can't do both at once.
+
+**Hand Models** shows Meta's hand (the same one Virtual Desktop shows in the headset) for Virtual Desktop's tracked hands in SteamVR, instead of a controller.
+
+- The first time you turn it on, Virtual Desktop restarts on your headset so the add-on can get the hand shape from it. After that it's saved next to the add-on. Restart SteamVR once it's made, so the fingers can move.
+- Each finger curls and spreads like yours, and the thumb swings across the palm, following the finger tracking Virtual Desktop sends. Each part of a finger turns as one piece, so it's close but not exact. Games that show their own hands, like VRChat, still use your real finger movements.
 
 ## Camera Passthrough
 
@@ -154,8 +187,10 @@ Double-click `uninstall.cmd`, restart SteamVR, then delete the folder.
 The add-on also leaves small helper scripts on your headset. Restarting your headset stops them, and if you want them gone completely, run this with your headset connected:
 
 ```
-adb shell rm /data/local/tmp/quest_brightness_watch.sh /data/local/tmp/quest_brightness.pid /data/local/tmp/quest_fan_boost.sh /data/local/tmp/quest_fan.pid /data/local/tmp/quest_screen_off /data/local/tmp/qcam /data/local/tmp/qcam.log
+adb shell rm /data/local/tmp/quest_brightness_watch.sh /data/local/tmp/quest_brightness.pid /data/local/tmp/quest_fan_boost.sh /data/local/tmp/quest_fan.pid /data/local/tmp/quest_fan.level /data/local/tmp/quest_screen_off /data/local/tmp/qcam /data/local/tmp/qcam.log
 ```
+
+If you used **One Hand, One Controller**, turn it off before uninstalling to put Virtual Desktop's setting back the way it was.
 
 ## Building from source
 
@@ -193,7 +228,7 @@ The Quest's face sensor is handled by the headset's helper chip, which only repo
 
 When the screen is turned off, the add-on leaves a note on the headset (`/data/local/tmp/quest_screen_off`) with the brightness to go back to. If SteamVR closes or crashes before turning it back on, the watcher script sees the note, checks the face sensor's latest state in the log about once a second, and turns the screen back on once the headset has been worn for a few seconds.
 
-The fan driver limits the fan to the `max-rpm` in the device tree (7000), and pulls it back down within a few seconds if anything goes past it. Fan Boost runs a small script (`/data/local/tmp/quest_fan_boost.sh`) that writes full power (255) to the fan's `pwm` file every half second, which keeps it at about 10,000 rpm. When the script stops, the driver takes over again. If SteamVR closes without the add-on getting to stop it (for example when another add-on crashes SteamVR), the script notices the add-on hasn't checked in for 3 minutes and stops by itself.
+The fan driver limits the fan to the `max-rpm` in the device tree (7000), and pulls it back down within a few seconds if anything goes past it. Fan Boost runs a small script (`/data/local/tmp/quest_fan_boost.sh`) that writes the chosen power (Fan Speed, out of 255) to the fan's `pwm` file every half second; full power keeps it at about 10,000 rpm. It only ever raises the value, so if the fan driver wants more because the headset is hot, it gets it. The add-on rewrites the chosen power in `/data/local/tmp/quest_fan.level` each time it checks in. When the script stops, the driver takes over again. If SteamVR closes without the add-on getting to stop it (for example when another add-on crashes SteamVR), the script notices the add-on hasn't checked in for 3 minutes and stops by itself.
 
 #### Camera Passthrough
 
@@ -202,6 +237,20 @@ The cameras are read by a small helper the add-on copies to the headset (`/data/
 SteamVR's Room View was made for the Valve Index, whose cameras are part of the headset itself. Here the headset belongs to Virtual Desktop's driver, so the add-on hooks Virtual Desktop's headset as SteamVR adds it (`IVRServerDriverHost::TrackedDeviceAdded`) and answers SteamVR's request for its `IVRCameraComponent_003`. To get there in time, the add-on loads with the headset drivers (`hmd_presence` in its manifest, and a high `loadPriority`). Frames go to SteamVR as YUYV (like the Index sends them, which SteamVR's edge and ghost styles need) through the block queue Room View reads from (`/lighthouse/camera/raw_frames`, `IVRBlockQueue_005`), with each frame's capture time in its paths. The approach follows [openvr_camera_sim](https://github.com/Rectus/openvr_camera_sim).
 
 Each eye's picture is a 960x960 pinhole view (the same size as the Index's camera) from that eye, 110° across. For every pixel, the add-on works out where that direction lands in each camera, assuming everything is 1.5 m away (`passthrough_distance_cm`). It uses each camera's position, lens and fisheye distortion (Meta's Fisheye62) from the headset's factory calibration (`/persist/calibration/camera_calibration.json`). Each eye mostly uses the lower camera on its own side, and the others fill in where it can't see. Cameras fade into each other near the edges of their view, and their brightness is matched where they overlap, since each one sets its own exposure. All of that goes into a lookup table once, so each frame is a quick blend. The upper cameras are sent at half size (`passthrough_top_factor`), since they only fill the edges.
+
+#### Guardian, heat and night display
+
+The Guardian service reports its state with `dumpsys activity service com.oculus.guardian`, which doesn't need root: the boundary in use, where it's anchored in the headset's tracking space (`worldFromGravityAlignedAnchor`), the play area rectangle (`runtime_stage_space`) and the head's pose. The boundary's outline is in `/data/user/0/com.oculus.guardian/files/guardian/guardian_info.json`, which needs root. Virtual Desktop gives SteamVR poses in its own space, so while your head is still, the add-on compares the head's pose from the Guardian service with SteamVR's (`GetRawTrackedDevicePoses`). Both spaces have up in the same direction, so that gives a turn and a shift between them. The outline goes to SteamVR as chaperone JSON on the headset (`Prop_DriverProvidedChaperoneJson_String`), with the largest rectangle that fits inside it, centred on SteamVR's origin, as the play area.
+
+Night Display is the Quest compositor's own "night shift". It's kept in Meta's preference store as `night_shift_activated` and `night_shift_color_temperature`, which the add-on reads and sets with `oculuspreferences` (root only). The compositor applies a change straight away. SteamVR's own Night Mode toggle can be shown with `Prop_DisplayAllowNightMode_Bool`, but it never reaches the driver, so the add-on has its own setting.
+
+Temperatures come from `/sys/class/thermal`, readable without root. The headset counts as slowing down when a CPU or GPU's top speed is held below its normal maximum (`scaling_max_freq` against `cpuinfo_max_freq`, and the GPU's `max_gpuclk`), or Android reports a thermal status, for three check-ins in a row (speed caps come and go briefly for other reasons too).
+
+#### Hand tracking
+
+Virtual Desktop's headset app has a full "multimodal" mode (each hand uses its controller while the controller is active, and hand tracking otherwise), turned on by its `UseMultiModal` setting. It only sets that from its Hand Tracking checkbox when the headset reports support for Meta's `XR_META_simultaneous_hands_and_controllers`, but it never asks for that property, so the checkbox never turns it on. The add-on stops Virtual Desktop, adds `"UseMultiModal":true` to `files/.config/Virtual Desktop/SharedUserSettings.json` in Virtual Desktop's app data (root), and starts it again. Removing it works the same way.
+
+For Hand Models, the add-on restarts Virtual Desktop with a small library loaded into it (`libqhands.so`, source in [`helper`](helper)). It asks the headset for Meta's hand mesh (`xrGetHandMeshFB`) on the hand trackers Virtual Desktop already makes, saves it to Virtual Desktop's cache folder, and changes nothing else. The add-on copies it to the PC, moves it into the frame Virtual Desktop uses for its hand devices (measured against the wrist joint on a Quest 2), and writes it as SteamVR render models in `resources\rendermodels`. Each finger bone becomes its own part (from the mesh's joint weights) with a `joystick` motion, which turns it about one fixed point by two angles: its curl, then its sideways turn (the thumb's first bone swings toward the palm instead). The real finger curls joint by joint and turns sideways at its knuckle, so each part's point is fitted to follow that over the whole range. The parts follow two-axis inputs the add-on adds to the hand device (`/input/hand_thumb` to `/input/hand_little`), filled in from the finger pose Virtual Desktop sends (`IVRDriverInput::UpdateSkeletonComponent`, read by wrapping it): each of the model's bones is pointed the way the same bone points in that pose (after lining up the two palms), keeping the model's own bone lengths, and then each part's two angles are picked to land it there while keeping the joints joined. SteamVR only links a model's parts to input when the device starts, so the add-on also wraps the hand devices' `Activate` and sets `Prop_RenderModelName_String` on `HANDL` and `HANDR` right after Virtual Desktop's own setup, and puts their own models back if you turn it off. The mesh isn't included with the add-on, since it's Meta's.
 
 Nothing on the headset's system partitions is touched, and everything resets when the headset restarts.
 

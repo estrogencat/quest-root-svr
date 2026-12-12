@@ -3,6 +3,8 @@
 #include "address_dialog.h"
 #include "adb.h"
 #include "headset_finder.h"
+#include "guardian.h"
+#include "hand_model.h"
 #include "quest_camera.h"
 #include "util.h"
 #include "vd_hook.h"
@@ -20,6 +22,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstring>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -62,6 +65,15 @@ constexpr char supported[] = "headset_supported";  // hidden, remembered between
 constexpr char off_when_removed[] = "display_off_when_removed";
 constexpr char tell_steamvr[] = "report_wear_to_steamvr";
 constexpr char fan_boost[] = "fan_boost";
+constexpr char fan_speed[] = "fan_speed";  // percent, 40-100
+constexpr char fan_when_hot[] = "fan_when_hot";
+constexpr char guardian_sync[] = "guardian_play_area";
+constexpr char hand_controller[] = "one_hand_one_controller";
+constexpr char hand_models[] = "hand_models";
+constexpr char night_display[] = "night_display";
+constexpr char night_warmth[] = "night_display_kelvin";
+constexpr char heat[] = "headset_heat";                // filled in by the driver
+constexpr char temperature[] = "headset_temperature";  // filled in by the driver
 constexpr char passthrough[] = "camera_passthrough";
 constexpr char passthrough_factor[] = "passthrough_factor";      // hidden: 1 = full size, 2 = half
 constexpr char passthrough_top_factor[] = "passthrough_top_factor";  // hidden: same, for the upper cameras
@@ -88,6 +100,23 @@ enum class Status : int {
     NoRoot = 11,
     NotSupported = 12,
 };
+
+// what the settings page shows for the headset's heat (headset_heat)
+enum class HeatLevel : int {
+    Unknown = 0,
+    Normal = 1,
+    SlowingDown = 2,
+    VeryHot = 3,
+};
+
+const char* HeatText(HeatLevel h) {
+    switch (h) {
+    case HeatLevel::Normal: return "at a normal temperature";
+    case HeatLevel::SlowingDown: return "slowing down to cool off";
+    case HeatLevel::VeryHot: return "very hot";
+    default: return "unknown";
+    }
+}
 
 const char* StatusText(Status s) {
     switch (s) {
@@ -179,6 +208,13 @@ struct Config {
     bool off_when_removed = true;
     bool tell_steamvr = true;
     bool fan_boost = false;
+    int fan_speed = 100;
+    bool fan_when_hot = false;
+    bool guardian_sync = true;
+    bool night_display = false;
+    int night_kelvin = 2856;
+    bool hand_controller = false;
+    bool hand_models = false;
     bool passthrough = false;
     int passthrough_factor = 1;
     int passthrough_top_factor = 2;
@@ -189,7 +225,10 @@ struct Config {
         return ip == o.ip && port == o.port && auto_find == o.auto_find && reapply_seconds == o.reapply_seconds &&
                adb_path == o.adb_path && enable == o.enable && restore_on_exit == o.restore_on_exit &&
                smooth == o.smooth && off_when_removed == o.off_when_removed && tell_steamvr == o.tell_steamvr &&
-               fan_boost == o.fan_boost && passthrough == o.passthrough &&
+               fan_boost == o.fan_boost && fan_speed == o.fan_speed && fan_when_hot == o.fan_when_hot &&
+               guardian_sync == o.guardian_sync && night_display == o.night_display && night_kelvin == o.night_kelvin &&
+               hand_controller == o.hand_controller && hand_models == o.hand_models &&
+               passthrough == o.passthrough &&
                passthrough_factor == o.passthrough_factor && passthrough_top_factor == o.passthrough_top_factor &&
                passthrough_lead_ms == o.passthrough_lead_ms && passthrough_size == o.passthrough_size;
     }
@@ -229,10 +268,24 @@ public:
             vdhook::WatchDeviceAdded();
             if (vdhook::Install()) Log("note: the headset was added before this driver loaded");
         }
+        if (cfg_.hand_models) {
+            // vd's hands start just after the headset, and need our model by then. models from an
+            // older version get made again from the saved hand shape first (it's quick)
+            std::wstring models = ResourcesDir() + L"\\rendermodels";
+            std::string why;
+            if (!handmodel::Exist(models) && handmodel::Build(ResourcesDir() + L"\\handmesh", models, &why))
+                Log("updated the hand models");
+            UpdateHandModels(true);
+            if (GetInt("loadPriority", 0) < 100) VRSettings()->SetInt32(kSection, "loadPriority", 100);
+            vdhook::WatchDeviceAdded();
+            static handmodel::Rig rigs[2];
+            if (handmodel::LoadRigs(ResourcesDir() + L"\\handmesh", rigs)) vdhook::WatchHandInput(rigs);
+        }
 
         stop_ = false;
         worker_ = std::thread(&Provider::WorkerLoop, this);
         wear_thread_ = std::thread(&Provider::WearLoop, this);
+        extras_thread_ = std::thread(&Provider::ExtrasLoop, this);
         camera_thread_ = std::thread(&Provider::CameraLoop, this);
         placeholder_thread_ = std::thread(&Provider::PlaceholderLoop, this);
         return VRInitError_None;
@@ -276,10 +329,10 @@ public:
         }
 
         auto give_up = Clock::now() + std::chrono::seconds(4);
-        auto done = [&] { return worker_done_ && wear_done_ && camera_done_ && placeholder_done_; };
+        auto done = [&] { return worker_done_ && wear_done_ && extras_done_ && camera_done_ && placeholder_done_; };
         while (!done() && Clock::now() < give_up) Sleep(20);
         bool all_done = done();
-        for (std::thread* t : {&worker_, &wear_thread_, &camera_thread_, &placeholder_thread_})
+        for (std::thread* t : {&worker_, &wear_thread_, &extras_thread_, &camera_thread_, &placeholder_thread_})
             if (t->joinable()) all_done ? t->join() : t->detach();
         if (!all_done) Log("some background work was still busy, left it to finish");
         vdhook::Uninstall();
@@ -300,6 +353,8 @@ public:
         WriteStatus();
         ApplyHmdProps();
         SetupCamera();
+        ApplyChaperone();
+        ApplyHandModels(now);
     }
 
     bool ShouldBlockStandbyMode() override { return false; }
@@ -328,6 +383,13 @@ private:
         c.off_when_removed = GetBool(key::off_when_removed, true);
         c.tell_steamvr = GetBool(key::tell_steamvr, true);
         c.fan_boost = GetBool(key::fan_boost, false);
+        c.fan_speed = std::clamp(GetInt(key::fan_speed, 100), 40, 100);
+        c.fan_when_hot = GetBool(key::fan_when_hot, false);
+        c.guardian_sync = GetBool(key::guardian_sync, true);
+        c.night_display = GetBool(key::night_display, false);
+        c.night_kelvin = std::clamp(GetInt(key::night_warmth, 2856), 2000, 5000);
+        c.hand_controller = GetBool(key::hand_controller, false);
+        c.hand_models = GetBool(key::hand_models, false);
         c.passthrough = GetBool(key::passthrough, false);
         c.passthrough_factor = std::clamp(GetInt(key::passthrough_factor, 1), 1, 4);
         c.passthrough_top_factor = std::clamp(GetInt(key::passthrough_top_factor, 2), 1, 4);
@@ -354,8 +416,16 @@ private:
             std::lock_guard<std::mutex> lk(m_);
             if (!(c == cfg_)) {
                 bool address_changed = c.ip != cfg_.ip || c.port != cfg_.port;
-                if (c.enable != cfg_.enable || c.off_when_removed != cfg_.off_when_removed || c.fan_boost != cfg_.fan_boost)
+                if (c.enable != cfg_.enable || c.off_when_removed != cfg_.off_when_removed || c.fan_boost != cfg_.fan_boost ||
+                    c.fan_speed != cfg_.fan_speed || c.fan_when_hot != cfg_.fan_when_hot)
                     want_apply_ = true;
+                if (c.hand_models != cfg_.hand_models) {
+                    UpdateHandModels(c.hand_models);
+                    if (c.hand_models) vdhook::WatchDeviceAdded();
+                }
+                if (c.night_display != cfg_.night_display || c.night_kelvin != cfg_.night_kelvin ||
+                    c.hand_controller != cfg_.hand_controller || c.hand_models != cfg_.hand_models)
+                    extras_wake_ = true;
                 cfg_ = c;
                 if (address_changed) want_poll_ = true;
                 cv_.notify_all();
@@ -443,12 +513,37 @@ private:
     }
 
     void WriteStatus() {
+        bool pull;
+        {
+            std::lock_guard<std::mutex> lk(m_);
+            pull = night_pull_;
+            night_pull_ = false;
+        }
+        if (pull) {
+            VRSettings()->SetBool(kSection, key::night_display, night_on_);
+            VRSettings()->SetInt32(kSection, key::night_warmth, night_kelvin_);
+            // keep cfg_ in step so this doesn't look like a change made in steamvr
+            std::lock_guard<std::mutex> lk(m_);
+            cfg_.night_display = night_on_;
+            cfg_.night_kelvin = night_kelvin_;
+        }
+
         int s;
         {
             std::lock_guard<std::mutex> lk(m_);
             s = (int)status_;
         }
         if (GetInt(key::status, INT_MIN) != s) VRSettings()->SetInt32(kSection, key::status, s);
+
+        int heat, temp;
+        {
+            std::lock_guard<std::mutex> lk(m_);
+            bool live = status_ == Status::Active || status_ == Status::Off;
+            heat = live ? (int)heat_level_ : 0;
+            temp = live ? heat_cpu_ : 0;
+        }
+        if (GetInt(key::heat, INT_MIN) != heat) VRSettings()->SetInt32(kSection, key::heat, heat);
+        if (temp > 0 && GetInt(key::temperature, INT_MIN) != temp) VRSettings()->SetInt32(kSection, key::temperature, temp);
     }
 
     // the sensor flickers while the headset is being adjusted, so taking it off only counts
@@ -602,19 +697,323 @@ private:
             watcher_for_.clear();
         }
 
-        if (cfg.fan_boost && fan_for_ != serial) {
-            if (adb.StartFanBoost(serial)) {
+        bool want_fan = cfg.fan_boost || (cfg.fan_when_hot && hot_fan_);
+        if (want_fan && fan_for_ != serial) {
+            if (adb.StartFanBoost(serial, cfg.fan_speed)) {
                 fan_for_ = serial;
                 Log("started the fan boost");
             }
-        } else if (cfg.fan_boost) {
-            adb.KeepFanBoost(serial);
-        } else if (!cfg.fan_boost && !fan_for_.empty()) {
+        } else if (want_fan) {
+            adb.KeepFanBoost(serial, cfg.fan_speed);
+        } else if (!fan_for_.empty()) {
             adb.StopFanBoost(fan_for_);
             fan_for_.clear();
             Log("stopped the fan boost");
         }
         return true;
+    }
+
+    // how warm the headset is, for the settings page, and to boost the fan while it's slowing down
+    void UpdateHeat(Adb& adb, const std::string& serial, const Config& cfg) {
+        Heat h = adb.ReadHeat(serial);
+        if (!h.ok) return;
+        HeatLevel seen = h.android_status >= 3 ? HeatLevel::VeryHot
+                         : h.capped || h.android_status >= 1 ? HeatLevel::SlowingDown
+                                                              : HeatLevel::Normal;
+        // speed caps come and go briefly for other reasons, so only believe a change once it sticks
+        if (seen != heat_seen_) {
+            heat_seen_ = seen;
+            heat_seen_count_ = 0;
+        }
+        auto now = Clock::now();
+        {
+            std::lock_guard<std::mutex> lk(m_);
+            heat_cpu_ = (int)std::lround(h.cpu);
+            if (++heat_seen_count_ >= 3 || heat_level_ == HeatLevel::Unknown) {
+                if (seen != heat_level_)
+                    Log("headset is %s (cpu %.0f C, gpu %.0f C, battery %.0f C%s%s)", HeatText(seen), h.cpu, h.gpu, h.battery,
+                        h.capped ? "; held back: " : "", h.capped_what.c_str());
+                heat_level_ = seen;
+            }
+        }
+        HeatLevel level;
+        {
+            std::lock_guard<std::mutex> lk(m_);
+            level = heat_level_;
+        }
+        // boost while it's slowing down, until it's been back to normal for a couple of minutes
+        if (level != HeatLevel::Normal) cool_since_ = now;
+        bool hot = level != HeatLevel::Normal || (hot_fan_ && now - cool_since_ < std::chrono::minutes(2));
+        if (hot != hot_fan_) {
+            hot_fan_ = hot;
+            if (cfg.fan_when_hot && !cfg.fan_boost) {
+                Log(hot ? "boosting the fan while the headset cools off" : "headset has cooled off, fan back to normal");
+                std::lock_guard<std::mutex> lk(m_);
+                want_apply_ = true;
+                cv_.notify_all();
+            }
+        }
+    }
+
+    // the slower checks (heat, guardian, night display) on their own thread, so they never hold up
+    // brightness or fan changes
+    void ExtrasLoop() {
+        Adb adb(&stop_);
+        auto next = Clock::now();
+        while (!stop_) {
+            Config cfg;
+            std::string serial;
+            bool woke;
+            {
+                std::unique_lock<std::mutex> lk(m_);
+                cv_.wait_for(lk, std::chrono::milliseconds(500), [this] { return stop_ || extras_wake_; });
+                if (stop_) break;
+                woke = extras_wake_;
+                extras_wake_ = false;
+                cfg = cfg_;
+                serial = wear_serial_;
+            }
+            if (serial.empty() || (!adb.Found() && !adb.Locate(cfg.adb_path))) continue;
+            if (woke) SyncNightDisplay(adb, serial, cfg);  // a change made in steamvr goes out right away
+            SyncHands(adb, serial, cfg);
+            if (Clock::now() < next) continue;
+            next = Clock::now() + std::chrono::seconds(cfg.reapply_seconds);
+            UpdateHeat(adb, serial, cfg);
+            if (cfg.guardian_sync) SyncGuardian(adb, serial);
+            SyncNightDisplay(adb, serial, cfg);
+        }
+        extras_done_ = true;
+    }
+
+    // virtual desktop's hand + controller mode, and the hand models for its hand devices. both
+    // restart vd on the headset, so they only run when the setting changes (or once at start)
+    void SyncHands(Adb& adb, const std::string& serial, const Config& cfg) {
+        if (cfg.hand_controller != vd_multimodal_set_) {
+            vd_multimodal_set_ = cfg.hand_controller;
+            if (!GetModuleHandleW(L"driver_VirtualDesktop.dll")) {
+                if (cfg.hand_controller) Log("one hand, one controller only works with virtual desktop");
+            } else if (adb.SetVdMultiModal(serial, cfg.hand_controller)) {
+                Log(cfg.hand_controller ? "turned on virtual desktop's one hand, one controller mode"
+                                        : "turned off virtual desktop's one hand, one controller mode");
+            } else {
+                Log("couldn't change virtual desktop's hand mode (this needs root)");
+            }
+        }
+
+        if (!cfg.hand_models) {
+            hand_models_tried_ = false;
+            return;
+        }
+        std::wstring dir = ResourcesDir() + L"\\rendermodels";
+        if (hand_models_tried_ || handmodel::Exist(dir)) return;
+        hand_models_tried_ = true;
+        if (!GetModuleHandleW(L"driver_VirtualDesktop.dll")) {
+            Log("hand models only work with virtual desktop");
+            return;
+        }
+        // the hand shape is kept next to the add-on, so newer models can be made without vd
+        std::wstring mesh_dir = ResourcesDir() + L"\\handmesh";
+        CreateDirectoryW(mesh_dir.c_str(), nullptr);
+        std::string why;
+        if (handmodel::Build(mesh_dir, dir, &why)) {
+            UpdateHandModels(true);
+            Log("updated the hand models. restart steamvr for their fingers to move");
+            return;
+        }
+        Log("restarting virtual desktop on the headset to get meta's hand shape");
+        if (!adb.GrabHandMesh(serial, HelperPath(), ResourcesDir() + L"\\libqhands.so", mesh_dir, &why) ||
+            !handmodel::Build(mesh_dir, dir, &why)) {
+            Log("couldn't make the hand models: %s", why.c_str());
+            return;
+        }
+        UpdateHandModels(true);
+        Log("made hand models from your headset's hand shape. restart steamvr for their fingers to move");
+    }
+
+    // the quest's night display, kept in step both ways: a change in steamvr's settings goes to
+    // the headset, and one made on the headset (its quick settings) comes back to steamvr's
+    void SyncNightDisplay(Adb& adb, const std::string& serial, const Config& cfg) {
+        bool on;
+        int kelvin;
+        if (!adb.GetNightDisplay(serial, &on, &kelvin)) return;  // no root
+        kelvin = std::clamp(kelvin, 2000, 5000);
+        bool ours_changed = night_known_ && (cfg.night_display != night_on_ || cfg.night_kelvin != night_kelvin_);
+        bool theirs_changed = !night_known_ || on != night_on_ || kelvin != night_kelvin_;
+        if (ours_changed) {
+            if (adb.SetNightDisplay(serial, cfg.night_display, cfg.night_kelvin)) {
+                night_on_ = cfg.night_display;
+                night_kelvin_ = cfg.night_kelvin;
+                Log(cfg.night_display ? "turned night display on (%d K)" : "turned night display off", cfg.night_kelvin);
+            }
+        } else if (theirs_changed) {
+            night_on_ = on;
+            night_kelvin_ = kelvin;
+            night_known_ = true;
+            if (on != cfg.night_display || kelvin != cfg.night_kelvin) {
+                std::lock_guard<std::mutex> lk(m_);
+                night_pull_ = true;
+            }
+        }
+    }
+
+    // the quest's guardian as steamvr's play area. needs the head held still for a moment, to
+    // match up the headset's own space with the one virtual desktop gives steamvr
+    void SyncGuardian(Adb& adb, const std::string& serial) {
+        auto now = Clock::now();
+        if (now < next_guardian_) return;
+        next_guardian_ = now + std::chrono::seconds(have_link_ ? 60 : 10);
+
+        auto head = [](double m[3][4]) {
+            TrackedDevicePose_t p{};
+            VRServerDriverHost()->GetRawTrackedDevicePoses(0, &p, 1);
+            if (!p.bPoseIsValid) return false;
+            for (int r = 0; r < 3; r++)
+                for (int c = 0; c < 4; c++) m[r][c] = p.mDeviceToAbsoluteTracking.m[r][c];
+            return true;
+        };
+        double before[3][4], after[3][4];
+        if (!head(before)) return;
+        std::string dump = adb.GuardianDump(serial);
+        if (!head(after)) return;
+        // still enough? (the headset's own pose is from somewhere during that call)
+        double moved = std::hypot(std::hypot(after[0][3] - before[0][3], after[1][3] - before[1][3]), after[2][3] - before[2][3]);
+        double turned = 0;
+        for (int r = 0; r < 3; r++)
+            for (int c = 0; c < 3; c++) turned = std::max(turned, std::fabs(after[r][c] - before[r][c]));
+        if (moved > 0.015 || turned > 0.03) {
+            next_guardian_ = now + std::chrono::seconds(3);  // try again soon
+            return;
+        }
+        guardian::State st = guardian::ParseDump(dump);
+        guardian::Link sample;
+        if (!st.ok || !guardian::LinkFromHead(st.head, after, &sample)) return;
+
+        // a recenter or a new guardian moves things; small differences are just noise
+        bool moved_space = false;
+        if (!have_link_) {
+            link_ = sample;
+            have_link_ = moved_space = true;
+        } else {
+            double dyaw = std::fabs(std::remainder(sample.yaw - link_.yaw, 2 * 3.14159265358979));
+            double dt = std::hypot(std::hypot(sample.t.x - link_.t.x, sample.t.y - link_.t.y), sample.t.z - link_.t.z);
+            if (dyaw > 0.05 || dt > 0.10) {
+                link_ = sample;
+                moved_space = true;
+            } else {
+                link_ = guardian::Blend(link_, sample, 0.2);
+            }
+        }
+
+        // the outline needs root; without it the play area rectangle stands in
+        bool new_outline = false;
+        if (st.uuid != outline_uuid_ || st.timestamp != outline_stamp_) {
+            outline_ = guardian::ParseOutline(
+                adb.ReadRootFile(serial, "/data/user/0/com.oculus.guardian/files/guardian/guardian_info.json"), st.uuid);
+            outline_uuid_ = st.uuid;
+            outline_stamp_ = st.timestamp;
+            new_outline = true;
+        }
+        bool have_json;
+        {
+            std::lock_guard<std::mutex> lk(m_);
+            have_json = !chaperone_json_.empty();
+        }
+        if (!moved_space && !new_outline && have_json) return;
+
+        ETrackedPropertyError e;
+        PropertyContainerHandle_t h = VRProperties()->TrackedDeviceToPropertyContainer(k_unTrackedDeviceIndex_Hmd);
+        uint64_t universe = VRProperties()->GetUint64Property(h, Prop_CurrentUniverseId_Uint64, &e);
+        std::string json = guardian::ChaperoneJson(st, outline_, link_, universe);
+        if (json.empty()) return;
+        std::lock_guard<std::mutex> lk(m_);
+        chaperone_json_ = json;
+        chaperone_new_ = true;
+        chaperone_outline_ = !outline_.empty();
+    }
+
+    // hands the play area to steamvr (main thread)
+    void ApplyChaperone() {
+        std::string json;
+        bool outline, off;
+        {
+            std::lock_guard<std::mutex> lk(m_);
+            off = !cfg_.guardian_sync;
+            if (off) {
+                // turned off: give the play area back to whoever set it before
+                if (!chaperone_applied_) return;
+                chaperone_json_.clear();
+                chaperone_new_ = false;
+            } else if (!chaperone_new_) {
+                return;
+            }
+            chaperone_new_ = false;
+            json = chaperone_json_;
+            outline = chaperone_outline_;
+        }
+        PropertyContainerHandle_t h = VRProperties()->TrackedDeviceToPropertyContainer(k_unTrackedDeviceIndex_Hmd);
+        if (h == k_ulInvalidPropertyContainer) return;
+        ETrackedPropertyError e;
+        uint64_t universe = VRProperties()->GetUint64Property(h, Prop_CurrentUniverseId_Uint64, &e);
+        VRProperties()->SetStringProperty(h, Prop_DriverProvidedChaperoneJson_String, json.c_str());
+        VREvent_Data_t data{};
+        data.chaperone.m_nCurrentUniverse = universe;
+        VRServerDriverHost()->VendorSpecificEvent(k_unTrackedDeviceIndex_Hmd, VREvent_ChaperoneUniverseHasChanged, data, 0);
+        chaperone_applied_ = !off;
+        if (off) {
+            Log("stopped using your guardian as steamvr's play area");
+            return;
+        }
+        Log(outline ? "set steamvr's play area to your guardian" : "set steamvr's play area to your guardian's rectangle (the full outline needs root)");
+    }
+
+    // tells the hook which models vd's hands get as they start
+    void UpdateHandModels(bool on) {
+        if (on && handmodel::Exist(ResourcesDir() + L"\\rendermodels"))
+            vdhook::SetHandModels(std::string("{quest_brightness}") + handmodel::kLeft,
+                                  std::string("{quest_brightness}") + handmodel::kRight);
+        else
+            vdhook::SetHandModels("", "");
+    }
+
+    // vd's hand devices show a controller model, so give them meta's hand instead (main thread).
+    // vd sets its model once as it adds them, so checking every couple of seconds is plenty
+    void ApplyHandModels(Clock::time_point now) {
+        if (now < next_hand_check_) return;
+        next_hand_check_ = now + std::chrono::seconds(2);
+        static const std::wstring dir = ResourcesDir() + L"\\rendermodels\\";
+        CVRPropertyHelpers* props = VRProperties();
+        bool on;
+        {
+            std::lock_guard<std::mutex> lk(m_);
+            on = cfg_.hand_models;
+        }
+        if (!on) {
+            // turned off: give vd its own models back
+            for (auto& [i, model] : hand_model_was_) {
+                PropertyContainerHandle_t h = props->TrackedDeviceToPropertyContainer(i);
+                if (h != k_ulInvalidPropertyContainer) props->SetStringProperty(h, Prop_RenderModelName_String, model.c_str());
+            }
+            if (!hand_model_was_.empty()) Log("gave virtual desktop's hands their own models back");
+            hand_model_was_.clear();
+            return;
+        }
+        for (TrackedDeviceIndex_t i = 1; i < k_unMaxTrackedDeviceCount; i++) {
+            PropertyContainerHandle_t h = props->TrackedDeviceToPropertyContainer(i);
+            if (h == k_ulInvalidPropertyContainer) continue;
+            ETrackedPropertyError e = TrackedProp_Success;
+            std::string serial = props->GetStringProperty(h, Prop_SerialNumber_String, &e);
+            if (e != TrackedProp_Success) continue;
+            const char* model = serial == "HANDL" ? "quest_hand_left" : serial == "HANDR" ? "quest_hand_right" : nullptr;
+            if (!model) continue;
+            std::wstring folder = dir + std::wstring(model, model + strlen(model));
+            if (GetFileAttributesW(folder.c_str()) == INVALID_FILE_ATTRIBUTES) continue;
+            std::string want = std::string("{quest_brightness}") + model;
+            std::string had = props->GetStringProperty(h, Prop_RenderModelName_String, &e);
+            if (had == want) continue;
+            if (!hand_model_was_.count(i)) hand_model_was_[i] = had;
+            props->SetStringProperty(h, Prop_RenderModelName_String, want.c_str());
+            Log("gave virtual desktop's %s hand a hand model", serial == "HANDL" ? "left" : "right");
+        }
     }
 
     // checks a connected device, and sends the brightness if it works
@@ -856,17 +1255,20 @@ private:
     static constexpr int kCameraPort = 27800;
     static constexpr int kCameraMask = 15;  // all four
 
-    // the camera helper ships next to the driver: quest_brightness\resources\qcam
-    static std::wstring HelperPath() {
+    // quest_brightness\resources, next to the driver
+    static std::wstring ResourcesDir() {
         HMODULE self = nullptr;
         GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                           (LPCWSTR)&HelperPath, &self);
+                           (LPCWSTR)&ResourcesDir, &self);
         wchar_t path[MAX_PATH];
         GetModuleFileNameW(self, path, MAX_PATH);
         std::wstring p = path;
         for (int i = 0; i < 3; i++) p = p.substr(0, p.find_last_of(L'\\'));  // up from bin\win64\x.dll
-        return p + L"\\resources\\qcam";
+        return p + L"\\resources";
     }
+
+    // the camera helper ships next to the driver: quest_brightness\resources\qcam
+    static std::wstring HelperPath() { return ResourcesDir() + L"\\qcam"; }
 
     // calibration is remembered as numbers: f cx cy k0-k5 rot(9) pos(3) p0 p1, cameras split by ';'
     static std::string CalToString(const CameraCal& c) {
@@ -1182,6 +1584,10 @@ private:
 
     // main thread only
     Clock::time_point next_tick_{};
+    Clock::time_point next_hand_check_{};
+    std::map<TrackedDeviceIndex_t, std::string> hand_model_was_;  // vd's own models, for turning ours off
+    bool vd_multimodal_set_ = false;  // off at start leaves vd's setting alone
+    bool hand_models_tried_ = false;
     float last_gain_ = 1.0f;
     int last_level_ = 100;
     bool props_written_ = false;
@@ -1205,9 +1611,32 @@ private:
     bool camera_failed_ = false;           // main thread
     bool camera_configured_ = false, cal_from_headset_ = false;
     std::atomic<bool> passthrough_on_{false};
-    std::thread camera_thread_, placeholder_thread_;
+    std::thread camera_thread_, placeholder_thread_, extras_thread_;
     std::atomic<int64_t> last_real_frame_{0};  // qpc ticks
     Clock::time_point adb_ready_at_{};  // worker thread
+    HeatLevel heat_level_ = HeatLevel::Unknown;  // under m_
+    int heat_cpu_ = 0;                           // under m_
+    HeatLevel heat_seen_ = HeatLevel::Unknown;   // extras thread
+    int heat_seen_count_ = 0;                    // extras thread
+    std::atomic<bool> hot_fan_{false};           // set by the extras thread, read by the worker
+    bool extras_wake_ = false;                   // under m_
+    std::atomic<bool> extras_done_{false};
+    // night display as last seen on the headset (extras thread; read by the main thread after night_pull_)
+    std::atomic<bool> night_on_{false};
+    std::atomic<int> night_kelvin_{2856};
+    bool night_known_ = false;
+    bool night_pull_ = false;  // under m_
+    // guardian sync (extras thread, apart from the hand-over under m_)
+    Clock::time_point next_guardian_{};
+    bool have_link_ = false;
+    guardian::Link link_;
+    std::vector<guardian::Vec3> outline_;
+    std::string outline_uuid_;
+    uint64_t outline_stamp_ = 0;
+    std::string chaperone_json_;  // under m_
+    bool chaperone_new_ = false, chaperone_outline_ = false;  // under m_
+    bool chaperone_applied_ = false;                          // main thread
+    Clock::time_point cool_since_{};             // extras thread
     struct {
         Clock::duration devices{}, connect{}, check{}, send{};
     } took_;  // worker thread

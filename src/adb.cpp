@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <map>
 #include <optional>
 #include <sstream>
 
@@ -236,25 +237,28 @@ done
 static const char kWatcherPath[] = "/data/local/tmp/quest_brightness_watch.sh";
 
 // the driver's own speed control pulls the fan back down to its 7000 rpm limit within a few
-// seconds, so this keeps writing full power straight to it. that runs it at about 10000 rpm.
+// seconds, so this keeps writing the chosen power (0-255) straight to it; full power runs it at
+// about 10000 rpm. it only ever raises the fan, so if the headset wants more on its own, it gets it.
 // steamvr can close without the add-on getting to stop it (another add-on crashing it, say), so
-// the add-on touches a file now and then, and this stops by itself once that's gone quiet.
+// the add-on rewrites the level file now and then, and this stops by itself once that's gone quiet.
 static const char kFanScript[] = R"SH(#!/system/bin/sh
 pidf=/data/local/tmp/quest_fan.pid
-alive=/data/local/tmp/quest_fan.alive
+lvl=/data/local/tmp/quest_fan.level
 if [ -f $pidf ] && grep -q quest_fan /proc/$(cat $pidf)/cmdline 2>/dev/null; then exit 0; fi
 p=
 for h in /sys/class/hwmon/hwmon*; do [ "$(cat $h/name 2>/dev/null)" = pwmfan ] && p=$h/pwm; done
 [ -n "$p" ] || exit 1
 echo $$ > $pidf
-touch $alive
+[ -f $lvl ] || echo 255 > $lvl
 n=0
 while :; do
-  echo 255 > $p
+  want=$(cat $lvl 2>/dev/null)
+  [ -n "$want" ] || want=255
+  [ "$(cat $p)" -lt "$want" ] && echo $want > $p
   sleep 0.5
   n=$((n+1))
-  if [ $((n % 20)) = 0 ] && [ $(( $(date +%s) - $(stat -c %Y $alive 2>/dev/null || echo 0) )) -gt 180 ]; then
-    rm -f $pidf $alive
+  if [ $((n % 20)) = 0 ] && [ $(( $(date +%s) - $(stat -c %Y $lvl 2>/dev/null || echo 0) )) -gt 180 ]; then
+    rm -f $pidf $lvl
     exit 0
   fi
 done
@@ -295,12 +299,99 @@ bool Adb::StartWatcher(const std::string& serial) {
 }
 void Adb::StopWatcher(const std::string& serial) { KillScript(serial, "/data/local/tmp/quest_brightness.pid"); }
 // replaces any copy left running from before, so an updated script takes over
-bool Adb::StartFanBoost(const std::string& serial) {
+static int FanPwm(int percent) { return (std::clamp(percent, 40, 100) * 255 + 50) / 100; }
+
+// replaces any copy left running from before, so an updated script takes over
+bool Adb::StartFanBoost(const std::string& serial, int percent) {
     StopFanBoost(serial);
+    KeepFanBoost(serial, percent);
     return RunScript(serial, kFanScript, kFanPath);
 }
-void Adb::KeepFanBoost(const std::string& serial) {
-    Run("-s " + serial + " shell \"su -c 'touch /data/local/tmp/quest_fan.alive'\"", 5000);
+Heat Adb::ReadHeat(const std::string& serial) {
+    // grep -H prints file:value for many files from one process, which keeps this quick
+    ProcResult r = Run("-s " + serial +
+                           " shell \"cd /sys/class/thermal && grep -H . thermal_zone*/type thermal_zone*/temp 2>/dev/null;"
+                           " cd /sys/devices/system/cpu/cpufreq && grep -H . policy*/scaling_max_freq policy*/cpuinfo_max_freq;"
+                           " echo gpu:$(cat /sys/class/kgsl/kgsl-3d0/max_gpuclk) $(cat /sys/class/kgsl/kgsl-3d0/devfreq/available_frequencies);"
+                           " dumpsys thermalservice | grep -m1 'Thermal Status'\"",
+                       8000);
+    Heat h;
+    if (!r.ran || r.timed_out || r.exit_code != 0) return h;
+    std::map<std::string, std::string> type;
+    std::map<std::string, double> temp;
+    std::map<std::string, double> scaling, full;
+    double gpu_max = 0, gpu_top = 0;
+    size_t at = 0;
+    while (at < r.out.size()) {
+        size_t nl = r.out.find('\n', at);
+        std::string line = r.out.substr(at, nl == std::string::npos ? std::string::npos : nl - at);
+        at = nl == std::string::npos ? r.out.size() : nl + 1;
+        while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+        size_t colon = line.find(':');
+        if (colon == std::string::npos) continue;
+        std::string key = line.substr(0, colon), val = line.substr(colon + 1);
+        size_t slash = key.find('/');
+        std::string dir = slash == std::string::npos ? key : key.substr(0, slash);
+        std::string file = slash == std::string::npos ? "" : key.substr(slash + 1);
+        if (file == "type") type[dir] = val;
+        else if (file == "temp") temp[dir] = atof(val.c_str());
+        else if (file == "scaling_max_freq") scaling[dir] = atof(val.c_str());
+        else if (file == "cpuinfo_max_freq") full[dir] = atof(val.c_str());
+        else if (key == "gpu") {
+            gpu_max = atof(val.c_str());
+            gpu_top = atof(val.c_str() + std::min(val.size(), val.find(' ') + 1));
+        } else if (key == "Thermal Status") h.android_status = atoi(val.c_str());
+    }
+    auto starts = [](const std::string& s, const char* p) { return s.rfind(p, 0) == 0; };
+    auto ends = [](const std::string& s, const char* p) {
+        size_t n = strlen(p);
+        return s.size() >= n && s.compare(s.size() - n, n, p) == 0;
+    };
+    for (auto& [dir, name] : type) {
+        auto t = temp.find(dir);
+        if (t == temp.end() || t->second < -100000) continue;
+        double c = t->second / 1000.0;
+        if (starts(name, "cpu-") && ends(name, "-usr")) h.cpu = std::max(h.cpu, c);
+        else if (starts(name, "gpuss-") && ends(name, "-usr")) h.gpu = std::max(h.gpu, c);
+        else if (name == "battery") h.battery = c;
+    }
+    for (auto& [dir, f] : full)
+        if (scaling.count(dir) && scaling[dir] < f * 0.95) {
+            h.capped = true;
+            h.capped_what += (h.capped_what.empty() ? "" : ", ") + dir + " at " + std::to_string((int)(scaling[dir] / f * 100)) + "%";
+        }
+    if (gpu_top > 0 && gpu_max < gpu_top * 0.95) {
+        h.capped = true;
+        h.capped_what += (h.capped_what.empty() ? "" : ", ") + std::string("gpu at ") + std::to_string((int)(gpu_max / gpu_top * 100)) + "%";
+    }
+    h.ok = h.cpu > 0;
+    return h;
+}
+
+bool Adb::GetNightDisplay(const std::string& serial, bool* on, int* kelvin) {
+    ProcResult r = Run("-s " + serial +
+                           " shell \"su -c 'oculuspreferences --getc night_shift_activated night_shift_color_temperature'\"",
+                       8000);
+    if (!r.ran || r.timed_out) return false;
+    // [night_shift_activated : true] retrieved (user 0) successfully
+    size_t a = r.out.find("[night_shift_activated : "), k = r.out.find("[night_shift_color_temperature : ");
+    if (a == std::string::npos || k == std::string::npos) return false;
+    *on = r.out.compare(a + 25, 4, "true") == 0;
+    *kelvin = atoi(r.out.c_str() + k + 33);
+    return *kelvin > 0;
+}
+
+bool Adb::SetNightDisplay(const std::string& serial, bool on, int kelvin) {
+    // the compositor picks up each change straight away
+    ProcResult r = Run("-s " + serial + " shell \"su -c 'oculuspreferences --setc night_shift_color_temperature " +
+                           std::to_string(kelvin) + " night_shift_activated " + (on ? "true" : "false") + "'\"",
+                       8000);
+    return r.ran && !r.timed_out && r.out.find("successfully") != std::string::npos;
+}
+
+void Adb::KeepFanBoost(const std::string& serial, int percent) {
+    Run("-s " + serial + " shell \"su -c 'echo " + std::to_string(FanPwm(percent)) + " > /data/local/tmp/quest_fan.level'\"",
+        5000);
 }
 void Adb::StopFanBoost(const std::string& serial) { KillScript(serial, "/data/local/tmp/quest_fan.pid"); }
 
@@ -358,8 +449,145 @@ std::string Adb::ReadRootFile(const std::string& serial, const std::string& path
     return r.ran && !r.timed_out && r.exit_code == 0 ? r.out : "";
 }
 
+std::string Adb::GuardianDump(const std::string& serial) {
+    ProcResult r = Run("-s " + serial + " shell dumpsys activity service com.oculus.guardian", 8000);
+    return r.ran && !r.timed_out && r.exit_code == 0 ? r.out : "";
+}
+
 bool Adb::Forward(const std::string& serial, int port) {
     std::string p = "tcp:" + std::to_string(port);
     ProcResult r = Run("-s " + serial + " forward " + p + " " + p, 8000);
     return r.ran && !r.timed_out && r.exit_code == 0;
+}
+
+// --- virtual desktop ---
+
+static const char kVdCommon[] = R"SH(
+pkg=VirtualDesktop.Android
+start_vd() { am start -n "$(cmd package resolve-activity --brief $pkg | tail -1)" >/dev/null 2>&1; }
+)SH";
+
+// get | on | off. vd is stopped while its file changes, so it can't write over it.
+static const char kVdMultiModalScript[] = R"SH(
+f="/data/data/$pkg/files/.config/Virtual Desktop/SharedUserSettings.json"
+cur=$(cat "$f" 2>/dev/null)
+case "$cur" in *'"UseMultiModal":true'*) on=1;; *) on=0;; esac
+want=$on
+[ "$1" = on ] && want=1
+[ "$1" = off ] && want=0
+if [ "$want" != "$on" ]; then
+  running=$(pidof $pkg)
+  am force-stop $pkg
+  cur=$(cat "$f" 2>/dev/null)
+  [ -n "$cur" ] || cur='{}'
+  cur=$(echo "$cur" | sed -e 's/,"UseMultiModal":[a-z]*//' -e 's/"UseMultiModal":[a-z]*,\{0,1\}//')
+  if [ $want = 1 ]; then
+    case "$cur" in '{}') cur='{"UseMultiModal":true}';; *) cur="${cur%\}},\"UseMultiModal\":true}";; esac
+  fi
+  mkdir -p "$(dirname "$f")"
+  printf '%s' "$cur" > "$f"
+  chown $(stat -c %u:%g "/data/data/$pkg/files") "$f"
+  chmod 600 "$f"
+  restorecon "$f" 2>/dev/null
+  [ -n "$running" ] && start_vd
+fi
+echo "VD_MULTIMODAL=$want"
+)SH";
+static const char kVdMultiModalPath[] = "/data/local/tmp/quest_vd_multimodal.sh";
+
+// args: injector, hook. vd makes its hand trackers a moment after it starts; the hook saves the
+// mesh then
+static const char kHandMeshScript[] = R"SH(
+c=/data/data/$pkg/cache
+rm -f $c/handmesh_1.bin $c/handmesh_2.bin /data/local/tmp/handmesh_*.bin
+am force-stop $pkg
+chmod 755 $1
+chmod 644 $2
+$1 inject $pkg $2 20 </dev/null >/data/local/tmp/qhands.log 2>&1 &
+sleep 0.3
+start_vd
+n=0
+while [ $n -lt 60 ] && ! { [ -s $c/handmesh_1.bin ] && [ -s $c/handmesh_2.bin ]; }; do sleep 0.5; n=$((n+1)); done
+if [ -s $c/handmesh_1.bin ] && [ -s $c/handmesh_2.bin ]; then
+  cp $c/handmesh_1.bin $c/handmesh_2.bin /data/local/tmp/ && chmod 644 /data/local/tmp/handmesh_*.bin
+  echo HANDMESH_OK
+else
+  echo HANDMESH_NONE
+  cat /data/local/tmp/qhands.log
+fi
+rm -f $1 $2 /data/local/tmp/qhands.log
+)SH";
+static const char kHandMeshPath[] = "/data/local/tmp/quest_handmesh.sh";
+
+ProcResult Adb::RunRootScript(const std::string& serial, const char* script, const std::string& remote,
+                              const std::string& args, DWORD timeout_ms) {
+    ProcResult fail;
+    wchar_t dir[MAX_PATH];
+    if (!GetTempPathW(MAX_PATH, dir)) return fail;
+    std::wstring local = std::wstring(dir) + Widen(remote.substr(remote.rfind('/') + 1));
+    std::string text = std::string(kVdCommon) + script;
+    HANDLE h = CreateFileW(local.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return fail;
+    DWORD wrote = 0;
+    BOOL ok = WriteFile(h, text.data(), (DWORD)text.size(), &wrote, nullptr);
+    CloseHandle(h);
+    if (!ok) return fail;
+    ProcResult r = Run("-s " + serial + " push \"" + Narrow(local) + "\" " + remote, 8000);
+    DeleteFileW(local.c_str());
+    if (r.out.find("pushed") == std::string::npos) return fail;
+    r = Run("-s " + serial + " shell \"su -c 'sh " + remote + " " + args + "; rm -f " + remote + "'\"", timeout_ms);
+    return r;
+}
+
+bool Adb::Push(const std::string& serial, const std::wstring& local, const std::string& remote, const char* mode) {
+    ProcResult r = Run("-s " + serial + " push \"" + Narrow(local) + "\" " + remote, 15000);
+    if (r.out.find("pushed") == std::string::npos) return false;
+    Run("-s " + serial + " shell chmod " + mode + " " + remote, 5000);
+    return true;
+}
+
+static bool ParseMultiModal(const ProcResult& r, bool* on) {
+    size_t p = r.out.find("VD_MULTIMODAL=");
+    if (p == std::string::npos) return false;
+    *on = r.out[p + 14] == '1';
+    return true;
+}
+
+bool Adb::GetVdMultiModal(const std::string& serial, bool* on) {
+    return ParseMultiModal(RunRootScript(serial, kVdMultiModalScript, kVdMultiModalPath, "get", 10000), on);
+}
+
+bool Adb::SetVdMultiModal(const std::string& serial, bool on) {
+    bool now = false;
+    ProcResult r = RunRootScript(serial, kVdMultiModalScript, kVdMultiModalPath, on ? "on" : "off", 20000);
+    return ParseMultiModal(r, &now) && now == on;
+}
+
+bool Adb::GrabHandMesh(const std::string& serial, const std::wstring& injector, const std::wstring& hook,
+                       const std::wstring& out_dir, std::string* why) {
+    const std::string inj = "/data/local/tmp/quest_handinject", lib = "/data/local/tmp/libqhands.so";
+    if (!Push(serial, injector, inj, "755") || !Push(serial, hook, lib, "644")) {
+        *why = "couldn't copy the helper to the headset";
+        return false;
+    }
+    ProcResult r = RunRootScript(serial, kHandMeshScript, kHandMeshPath, inj + " " + lib, 60000);
+    if (r.out.find("HANDMESH_OK") == std::string::npos) {
+        if (r.out.find("isn't running") != std::string::npos || r.out.find("attach") != std::string::npos)
+            *why = "couldn't get into virtual desktop on the headset (this needs root)";
+        else if (r.out.find("HANDMESH_NONE") != std::string::npos)
+            *why = "virtual desktop didn't start hand tracking; check that hand tracking is on in its settings";
+        else
+            *why = "this needs root";
+        return false;
+    }
+    for (int h = 1; h <= 2; h++) {
+        std::string name = "handmesh_" + std::to_string(h) + ".bin";
+        ProcResult p = Run("-s " + serial + " pull /data/local/tmp/" + name + " \"" + Narrow(out_dir + L"\\" + Widen(name)) + "\"", 15000);
+        if (p.out.find("pulled") == std::string::npos) {
+            *why = "couldn't copy the hand shape from the headset";
+            return false;
+        }
+    }
+    Run("-s " + serial + " shell \"su -c 'rm -f /data/local/tmp/handmesh_*.bin'\"", 5000);
+    return true;
 }

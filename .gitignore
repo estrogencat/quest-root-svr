@@ -1,3 +1,5 @@
 build/
 quest_brightness/bin/
 *.zip
+quest_brightness/resources/rendermodels/
+quest_brightness/resources/handmesh/

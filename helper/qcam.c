@@ -251,9 +251,127 @@ static void poke_bytes(uint64_t addr, const void* data, size_t len) {
     }
 }
 
+// file offset-free address of an exported symbol, read from the library on disk
+static uint64_t elf_sym(const char* path, const char* name) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return 0;
+    struct stat st;
+    fstat(fd, &st);
+    uint8_t* m = mmap(0, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (m == MAP_FAILED) return 0;
+    Elf64_Ehdr* eh = (Elf64_Ehdr*)m;
+    Elf64_Shdr* sh = (Elf64_Shdr*)(m + eh->e_shoff);
+    uint64_t out = 0;
+    for (int i = 0; i < eh->e_shnum && !out; i++) {
+        if (sh[i].sh_type != SHT_DYNSYM) continue;
+        Elf64_Sym* sym = (Elf64_Sym*)(m + sh[i].sh_offset);
+        const char* str = (const char*)(m + sh[sh[i].sh_link].sh_offset);
+        for (uint64_t k = 0; k < sh[i].sh_size / sizeof(Elf64_Sym); k++)
+            if (sym[k].st_value && !strcmp(str + sym[k].st_name, name)) { out = sym[k].st_value; break; }
+    }
+    munmap(m, st.st_size);
+    return out;
+}
+
+// base address and path of a library mapped in the target
+static uint64_t lib_base(pid_t pid, const char* lib, char* path_out) {
+    char mp[64], line[512];
+    snprintf(mp, sizeof mp, "/proc/%d/maps", pid);
+    FILE* f = fopen(mp, "r");
+    if (!f) return 0;
+    uint64_t base = 0;
+    while (fgets(line, sizeof line, f)) {
+        char* p = strchr(line, '/');
+        if (!p) continue;
+        p[strcspn(p, "\n")] = 0;
+        size_t n = strlen(p), l = strlen(lib);
+        if (n < l || strcmp(p + n - l, lib) || p[n - l - 1] != '/') continue;
+        uint64_t s, off;
+        if (sscanf(line, "%lx-%*s %*s %lx", &s, &off) == 2 && off == 0) { base = s; strcpy(path_out, p); break; }
+    }
+    fclose(f);
+    return base;
+}
+
+static pid_t find_pid_exact(const char* name) {
+    DIR* d = opendir("/proc");
+    struct dirent* e;
+    pid_t found = 0;
+    while ((e = readdir(d))) {
+        pid_t p = atoi(e->d_name);
+        if (p <= 0) continue;
+        char path[64], buf[256] = {0};
+        snprintf(path, sizeof path, "/proc/%d/cmdline", p);
+        int fd = open(path, O_RDONLY);
+        if (fd < 0) continue;
+        int n = read(fd, buf, sizeof buf - 1);
+        close(fd);
+        if (n > 0 && !strcmp(buf, name)) { found = p; break; }
+    }
+    closedir(d);
+    return found;
+}
+
+// call fn(a0, a1) in the stopped thread; it returns to address 0 and faults, which ends the call
+static int64_t rcall(uint64_t fn, uint64_t a0, uint64_t a1, int* ok) {
+    uint64_t r[NREGS];
+    memcpy(r, g_saved, sizeof r);
+    r[0] = a0; r[1] = a1; r[30] = 0;
+    r[31] = (g_saved[31] - 0x800) & ~0xfULL;
+    r[R_PC] = fn;
+    set_regs(r);
+    ptr(PTRACE_CONT, g_tid, 0, 0);
+    *ok = 0;
+    for (;;) {
+        int ws;
+        if (waitpid(g_tid, &ws, __WALL) < 0 || !WIFSTOPPED(ws)) return 0;
+        int sig = WSTOPSIG(ws);
+        uint64_t out[NREGS];
+        get_regs(out);
+        if (sig == SIGSEGV && out[R_PC] == 0) { *ok = 1; return out[0]; }
+        if (sig == SIGSEGV || sig == SIGBUS) { fprintf(stderr, "crashed at %lx\n", out[R_PC]); return 0; }
+        ptr(PTRACE_CONT, g_tid, 0, (void*)(long)(sig == SIGSTOP ? 0 : sig));
+    }
+}
+
+// load a library into a running app: qcam inject <process name> <library path> [wait seconds]
+static int do_inject(const char* name, const char* lib, int wait_s) {
+    pid_t pid = 0;
+    for (int i = 0; i < wait_s * 100 && !pid; i++) {
+        pid = find_pid_exact(name);
+        if (!pid) usleep(10000);
+    }
+    if (!pid) { fprintf(stderr, "%s isn't running\n", name); return 1; }
+    char dlpath[256] = {0};
+    uint64_t base = lib_base(pid, "libdl.so", dlpath);
+    uint64_t off = base ? elf_sym(dlpath, "dlopen") : 0;
+    if (!off) { fprintf(stderr, "no dlopen in %s\n", name); return 1; }
+    g_tid = pick_thread(pid);
+    g_svc = find_svc(pid);
+    if (!g_svc) { fprintf(stderr, "no svc in libc\n"); return 1; }
+    if (ptr(PTRACE_ATTACH, g_tid, 0, 0)) { perror("attach"); return 1; }
+    int ws;
+    waitpid(g_tid, &ws, __WALL);
+    get_regs(g_saved);
+    int ok = 0;
+    int64_t handle = 0;
+    uint64_t scratch = rsys(SYS_mmap_, 0, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (scratch <= 0xFFFFFFFFFFFFF000ULL) {
+        poke_bytes(scratch, lib, strlen(lib) + 1);
+        handle = rcall(base + off, scratch, 2 /* RTLD_NOW */, &ok);
+        rsys(215 /* munmap */, scratch, 4096, 0, 0, 0, 0);
+    }
+    set_regs(g_saved);
+    ptr(PTRACE_DETACH, g_tid, 0, 0);
+    fprintf(stderr, "pid=%d tid=%d dlopen -> %lx%s\n", pid, g_tid, handle, ok ? "" : " (call failed)");
+    return handle ? 0 : 1;
+}
+
 int main(int argc, char** argv) {
     // usage: qcam [stream|tcp|net|probe|diag|rate] [factor] [port] [camera mask] [top factor]
     const char* mode = argc > 1 ? argv[1] : "stream";
+    if (!strcmp(mode, "inject") && argc > 3) return do_inject(argv[2], argv[3], argc > 4 ? atoi(argv[4]) : 0);
     int factor = argc > 2 ? atoi(argv[2]) : 2;
     int interval = argc > 3 ? atoi(argv[3]) : 0;
     int cell_mask = argc > 4 ? atoi(argv[4]) & 15 : 15;  // which cameras to send (bit per camera)

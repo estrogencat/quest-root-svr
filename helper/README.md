@@ -56,6 +56,7 @@ down, 0 and 3 the upper pair looking out to the sides.
 
 ```
 qcam <stream|tcp|net> <factor> <port> <camera mask> [upper factor]
+qcam inject <process name> <library path> [seconds to wait for it]
 ```
 
 - `net` listens on the port for your whole network, `tcp` only for `adb forward`, and `stream`
@@ -63,6 +64,12 @@ qcam <stream|tcp|net> <factor> <port> <camera mask> [upper factor]
 - `factor` shrinks each picture (1 = 640x480, 2 = 320x240, ...). `upper factor` does the same for
   cameras 0 and 3, which the add-on sends at half size since they only fill the edges of the view.
 - `camera mask` picks the cameras, a bit per camera (15 = all four).
+
+`inject` loads a library into a running app (or one that's about to start, if you give it a wait).
+It stops one of the app's idle threads with ptrace, calls `dlopen` in it, and lets it carry on.
+The add-on uses it to load `libqhands.so` into Virtual Desktop as it starts, which saves Meta's
+hand mesh when Virtual Desktop makes its hand trackers. `libqhands.so` finds OpenXR calls by
+swapping the one place in `libdl.so` that every `dlsym` goes through.
 
 In `net` and `tcp` mode it keeps listening after a viewer disconnects, so reconnecting is instant.
 
@@ -80,4 +87,14 @@ restarts, and the helper leaves only `/data/local/tmp/qcam` and its log.
 
 ```
 aarch64-linux-gnu-gcc -O2 -static qcam.c -o ../quest_brightness/resources/qcam
+```
+
+`libqhands.so` is an Android library, built with clang against the headset's own `libc.so`,
+`libdl.so` and `liblog.so` (copy them from `/apex/com.android.runtime/lib64/bionic/` and
+`/system/lib64/` with `adb pull`), so no NDK is needed:
+
+```
+clang --target=aarch64-linux-android29 -O2 -fPIC -ffreestanding -nostdlib -shared -fuse-ld=lld \
+    -Wl,-soname,libqhands.so -Wl,-z,relro,-z,now qhands.c libc.so libdl.so liblog.so \
+    -o ../quest_brightness/resources/libqhands.so
 ```

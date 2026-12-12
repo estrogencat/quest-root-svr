@@ -21,6 +21,15 @@ enum class Probe {
     Ok,
 };
 
+// how warm the headset is, from its own sensors (no root needed)
+struct Heat {
+    bool ok = false;
+    double cpu = 0, gpu = 0, battery = 0;  // hottest sensor of each, celsius
+    bool capped = false;                   // the cpu or gpu is held below full speed to cool off
+    std::string capped_what;               // which, for the log
+    int android_status = 0;                // android's thermal status: 0 none ... 6 shutdown
+};
+
 class Adb {
 public:
     explicit Adb(const std::atomic<bool>* cancel) : cancel_(cancel) {}
@@ -49,10 +58,19 @@ public:
     void StopWatcher(const std::string& serial);
 
     // runs the fan at full power, past its normal limit, until stopped or the headset restarts
-    bool StartFanBoost(const std::string& serial);
+    // percent of full power, 40-100 (lower could let the headset overheat)
+    bool StartFanBoost(const std::string& serial, int percent);
     void StopFanBoost(const std::string& serial);
-    // tells the fan boost the add-on is still running; it stops by itself after 3 minutes without
-    void KeepFanBoost(const std::string& serial);
+    // sets the fan boost's speed, which also tells it the add-on is still running; it stops by
+    // itself after 3 minutes without
+    void KeepFanBoost(const std::string& serial, int percent);
+
+    // reads the headset's temperatures and whether it's slowing down to cool off
+    Heat ReadHeat(const std::string& serial);
+
+    // the quest's own night display (a warmer picture), kept in meta's preference store. needs root.
+    bool GetNightDisplay(const std::string& serial, bool* on, int* kelvin);
+    bool SetNightDisplay(const std::string& serial, bool on, int kelvin);
 
     // starts the camera helper (qcam) on the headset: it hands over the camera images once, then
     // serves the chosen cameras (bit per camera) on a tcp port over wifi
@@ -63,6 +81,19 @@ public:
     bool Forward(const std::string& serial, int port);
     // a file on the headset, read as root (empty if it couldn't be read)
     std::string ReadRootFile(const std::string& serial, const std::string& path);
+    // what the guardian service reports: the boundary in use, the play area and the head's pose
+    std::string GuardianDump(const std::string& serial);
+
+    // virtual desktop's own "hands and controllers at once" mode (its UseMultiModal setting). vd
+    // only offers it on headsets it thinks support it, so this sets it in vd's settings file and
+    // restarts vd if it's running. needs root. *on gets the state it ended in.
+    bool GetVdMultiModal(const std::string& serial, bool* on);
+    bool SetVdMultiModal(const std::string& serial, bool on);
+    // restarts virtual desktop on the headset with a small hook that saves meta's hand mesh, then
+    // copies it here as handmesh_1.bin (left) and handmesh_2.bin (right). needs root, and hand
+    // tracking turned on in vd. *why says what went wrong.
+    bool GrabHandMesh(const std::string& serial, const std::wstring& injector, const std::wstring& hook,
+                      const std::wstring& out_dir, std::string* why);
 
     // follows the face sensor through the headset's log, which works without root.
     // calls on_change(worn) with the last known state first, then on every change, until the
@@ -78,6 +109,10 @@ private:
     ProcResult Run(const std::string& args, DWORD timeout_ms = 10000);
     bool RunScript(const std::string& serial, const char* script, const std::string& remote);
     void KillScript(const std::string& serial, const std::string& pidfile);
+    // pushes a script and runs it as root, waiting for it to finish
+    ProcResult RunRootScript(const std::string& serial, const char* script, const std::string& remote,
+                             const std::string& args, DWORD timeout_ms);
+    bool Push(const std::string& serial, const std::wstring& local, const std::string& remote, const char* mode);
 
     std::wstring path_;
     const std::atomic<bool>* cancel_;

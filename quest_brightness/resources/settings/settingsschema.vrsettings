@@ -14,6 +14,43 @@
 						"value": 0,
 						"label": "Starting up"
 					},
+			{
+				"name": "/settings/driver_quest_brightness/headset_heat",
+				"control": "select",
+				"type": "int",
+				"label": "Headset Heat",
+				"text": "Whether your headset is slowing itself down to cool off, which can make the picture stutter. Filled in automatically. Changing it does nothing.",
+				"options": [
+					{
+						"value": 0,
+						"label": "Not connected"
+					},
+					{
+						"value": 1,
+						"label": "Normal"
+					},
+					{
+						"value": 2,
+						"label": "Slowing down to cool off"
+					},
+					{
+						"value": 3,
+						"label": "Very hot"
+					}
+				]
+			},
+			{
+				"name": "/settings/driver_quest_brightness/headset_temperature",
+				"control": "slider",
+				"type": "int",
+				"label": "Headset Temperature",
+				"title": "How hot your headset's processor is, in °C. Around 70-85 °C is normal while streaming. Filled in automatically. Changing it does nothing.",
+				"min": 20,
+				"max": 110,
+				"step": 1,
+				"minLabel": "20 °C",
+				"maxLabel": "110 °C"
+			},
 					{
 						"value": 1,
 						"label": "Searching"
@@ -86,6 +123,27 @@
 				"maxLabel": "Full"
 			},
 			{
+				"name": "/settings/driver_quest_brightness/night_display",
+				"control": "toggle",
+				"type": "bool",
+				"label": "Night Display",
+				"text": "Makes the picture warmer, easier on your eyes at night. It's the same as Night display in your Quest's quick settings, and they stay in step. Needs root.",
+				"on_label": "On",
+				"off_label": "Off"
+			},
+			{
+				"name": "/settings/driver_quest_brightness/night_display_kelvin",
+				"control": "slider",
+				"type": "int",
+				"label": "Night Display Warmth",
+				"title": "How warm Night Display makes the picture.",
+				"min": 2000,
+				"max": 5000,
+				"step": 100,
+				"minLabel": "Very warm",
+				"maxLabel": "Slightly warm"
+			},
+			{
 				"name": "/settings/driver_quest_brightness/smooth_changes",
 				"control": "toggle",
 				"type": "bool",
@@ -117,7 +175,55 @@
 				"control": "toggle",
 				"type": "bool",
 				"label": "Fan Boost",
-				"text": "Runs your headset's fan at full speed while SteamVR is open, faster than the Quest normally lets it go. It's louder, but keeps the headset cooler. It goes back to normal when SteamVR closes.",
+				"text": "Runs your headset's fan faster than the Quest normally lets it go while SteamVR is open, at the speed set below. It's louder, but keeps the headset cooler. It goes back to normal when SteamVR closes.",
+				"on_label": "On",
+				"off_label": "Off"
+			},
+			{
+				"name": "/settings/driver_quest_brightness/fan_speed",
+				"control": "slider",
+				"type": "int",
+				"label": "Fan Speed",
+				"title": "How fast Fan Boost runs the fan. 100% is about 10,000 rpm. It doesn't go lower than 40%, so the headset can't overheat, and if the headset wants the fan faster on its own, it still gets it.",
+				"min": 40,
+				"max": 100,
+				"step": 5,
+				"minLabel": "40%",
+				"maxLabel": "100%"
+			},
+			{
+				"name": "/settings/driver_quest_brightness/fan_when_hot",
+				"control": "toggle",
+				"type": "bool",
+				"label": "Boost Fan When Hot",
+				"text": "Turns Fan Boost on by itself while your headset is slowing down to cool off, at the speed set above, and back off once it's cooled down for a couple of minutes.",
+				"on_label": "On",
+				"off_label": "Off"
+			},
+			{
+				"name": "/settings/driver_quest_brightness/guardian_play_area",
+				"control": "toggle",
+				"type": "bool",
+				"label": "Use Guardian as Play Area",
+				"text": "Sets SteamVR's play area and chaperone to your Quest's Guardian, so you only draw it once. It updates by itself when you redraw your Guardian or recenter. Without root, it uses the rectangle inside your Guardian instead of its exact shape.",
+				"on_label": "On",
+				"off_label": "Off"
+			},
+			{
+				"name": "/settings/driver_quest_brightness/one_hand_one_controller",
+				"control": "toggle",
+				"type": "bool",
+				"label": "One Hand, One Controller",
+				"text": "Lets you use hand tracking on one hand while holding a controller in the other, using Virtual Desktop's own mode for it. Needs root and hand tracking turned on in Virtual Desktop. Virtual Desktop restarts on your headset when you change this, and its body tracking is off while this is on.",
+				"on_label": "On",
+				"off_label": "Off"
+			},
+			{
+				"name": "/settings/driver_quest_brightness/hand_models",
+				"control": "toggle",
+				"type": "bool",
+				"label": "Hand Models",
+				"text": "Shows a hand instead of a controller for Virtual Desktop's tracked hands, using Meta's own hand shape from your headset. The fingers bend along with your own. Games that show their own hands aren't affected. Needs root. The first time, Virtual Desktop restarts on your headset to get the hand shape, then restart SteamVR.",
 				"on_label": "On",
 				"off_label": "Off"
 			},
