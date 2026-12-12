@@ -94,7 +94,7 @@ You'll find these in **SteamVR Settings → Quest Root Tools**.
 | **Smooth Changes** | Fades between brightness levels instead of jumping straight to the new one. |
 | **Screen Off When Taken Off** | Turns the screen off while you're not wearing the headset, and fades it back in when you put it on. |
 | **Tell SteamVR When It's Taken Off** | Lets SteamVR and your games know when you take the headset off, so they can pause and SteamVR's own idle settings work. |
-| **Camera Passthrough** | Lets you see around you in SteamVR's Room View, using the headset's cameras. Off unless you turn it on. See [Camera Passthrough](#camera-passthrough). |
+| **Camera Passthrough** | Lets you see around you in SteamVR's Room View, using the headset's cameras. Quest 2 only for now. Off unless you turn it on. See [Camera Passthrough](#camera-passthrough). |
 | **Fan Boost** | Runs the fan at full speed (about 10,000 rpm) while SteamVR is open. It's louder, but keeps the headset cooler. It goes back to normal when SteamVR closes. Off unless you turn it on. |
 | **Reset When SteamVR Closes** | Sets your headset back to normal brightness when you close SteamVR. |
 | **Find Headset** | If your headset is plugged in with USB, it switches it to wireless and saves its address. If not, it looks for your headset on your network. |
@@ -108,6 +108,9 @@ You'll find these in **SteamVR Settings → Quest Root Tools**.
 The buttons that open things (like **Enter Address Manually**) open on your PC's desktop. If you're in VR, you can see them through Virtual Desktop's desktop view.
 
 ## Camera Passthrough
+
+> [!WARNING]
+> Camera Passthrough was made for the **Quest 2**, and probably won't work on other headsets like the Quest 3 or 3S yet. Their cameras work differently, so the part that reads them would need to be redone for each one. The rest of the add-on doesn't depend on it, so it's safe to leave off.
 
 Turn on **Camera Passthrough** in **SteamVR Settings → Quest Root Tools**, then restart SteamVR. Double-click the system button on your controller (or go to **Settings → Camera** in SteamVR) to open Room View, and you'll see around you.
 

@@ -126,7 +126,7 @@
 				"control": "toggle",
 				"type": "bool",
 				"label": "Camera Passthrough",
-				"text": "Lets you see around you in SteamVR's Room View (double-click the system button), using all four of your headset's cameras. Only works through Virtual Desktop. Restart SteamVR after turning it on.",
+				"text": "Lets you see around you in SteamVR's Room View (double-click the system button), using all four of your headset's cameras. Made for the Quest 2, so it probably won't work on other headsets yet. Only works through Virtual Desktop. Restart SteamVR after turning it on.",
 				"on_label": "On",
 				"off_label": "Off"
 			},
