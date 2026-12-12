@@ -3,7 +3,12 @@
 #include "address_dialog.h"
 #include "adb.h"
 #include "headset_finder.h"
+#include "quest_camera.h"
 #include "util.h"
+#include "vd_hook.h"
+
+#include <winsock2.h>
+#include <ws2tcpip.h>
 
 #include <openvr_driver.h>
 #include <shellapi.h>
@@ -19,6 +24,7 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <vector>
 
 using namespace vr;
 using Clock = std::chrono::steady_clock;
@@ -55,6 +61,12 @@ constexpr char supported[] = "headset_supported";  // hidden, remembered between
 constexpr char off_when_removed[] = "display_off_when_removed";
 constexpr char tell_steamvr[] = "report_wear_to_steamvr";
 constexpr char fan_boost[] = "fan_boost";
+constexpr char passthrough[] = "camera_passthrough";
+constexpr char passthrough_factor[] = "passthrough_factor";      // hidden: 1 = full size, 2 = half
+constexpr char passthrough_top_factor[] = "passthrough_top_factor";  // hidden: same, for the upper cameras
+constexpr char passthrough_lead_ms[] = "passthrough_lead_ms";    // hidden: camera delay correction
+constexpr char passthrough_distance_cm[] = "passthrough_distance_cm";  // hidden: how far away things are assumed to be
+constexpr char calibration[] = "camera_calibration";             // hidden, remembered between launches
 }  // namespace key
 
 // values match the status dropdown in settingsschema.vrsettings
@@ -164,12 +176,18 @@ struct Config {
     bool off_when_removed = true;
     bool tell_steamvr = true;
     bool fan_boost = false;
+    bool passthrough = false;
+    int passthrough_factor = 1;
+    int passthrough_top_factor = 2;
+    int passthrough_lead_ms = 10;
 
     bool operator==(const Config& o) const {
         return ip == o.ip && port == o.port && auto_find == o.auto_find && reapply_seconds == o.reapply_seconds &&
                adb_path == o.adb_path && enable == o.enable && restore_on_exit == o.restore_on_exit &&
                smooth == o.smooth && off_when_removed == o.off_when_removed && tell_steamvr == o.tell_steamvr &&
-               fan_boost == o.fan_boost;
+               fan_boost == o.fan_boost && passthrough == o.passthrough &&
+               passthrough_factor == o.passthrough_factor && passthrough_top_factor == o.passthrough_top_factor &&
+               passthrough_lead_ms == o.passthrough_lead_ms;
     }
     std::string Address() const { return ip.empty() ? "" : ip + ":" + std::to_string(port); }
 };
@@ -199,9 +217,20 @@ public:
         WriteStatus();
         Log("starting, address='%s', brightness=%d%%", cfg_.Address().c_str(), want_percent_);
 
+        if (cfg_.passthrough) {
+            ConfigureCamera();
+            vdhook::SetCamera(&camera_);
+            // load among the headset drivers next time, ahead of the one that adds the headset
+            if (GetInt("loadPriority", 0) < 100) VRSettings()->SetInt32(kSection, "loadPriority", 100);
+            vdhook::WatchDeviceAdded();
+            if (vdhook::Install()) Log("note: the headset was added before this driver loaded");
+        }
+
         stop_ = false;
         worker_ = std::thread(&Provider::WorkerLoop, this);
         wear_thread_ = std::thread(&Provider::WearLoop, this);
+        camera_thread_ = std::thread(&Provider::CameraLoop, this);
+        placeholder_thread_ = std::thread(&Provider::PlaceholderLoop, this);
         return VRInitError_None;
     }
 
@@ -214,6 +243,9 @@ public:
         wear_cancel_ = true;
         if (worker_.joinable()) worker_.join();
         if (wear_thread_.joinable()) wear_thread_.join();
+        if (camera_thread_.joinable()) camera_thread_.join();
+        if (placeholder_thread_.joinable()) placeholder_thread_.join();
+        vdhook::SetCamera(nullptr);
         dialog_.Close();
 
         // put the headset back to normal so its own menus aren't dim
@@ -252,6 +284,7 @@ public:
         UpdateWear(now);
         WriteStatus();
         ApplyHmdProps();
+        SetupCamera();
     }
 
     bool ShouldBlockStandbyMode() override { return false; }
@@ -280,6 +313,10 @@ private:
         c.off_when_removed = GetBool(key::off_when_removed, true);
         c.tell_steamvr = GetBool(key::tell_steamvr, true);
         c.fan_boost = GetBool(key::fan_boost, false);
+        c.passthrough = GetBool(key::passthrough, false);
+        c.passthrough_factor = std::clamp(GetInt(key::passthrough_factor, 1), 1, 4);
+        c.passthrough_top_factor = std::clamp(GetInt(key::passthrough_top_factor, 2), 1, 4);
+        c.passthrough_lead_ms = std::clamp(GetInt(key::passthrough_lead_ms, 10), -200, 500);
         return c;
     }
 
@@ -763,6 +800,293 @@ private:
         }
     }
 
+    // ---- camera passthrough ----
+
+    static constexpr int kCameraPort = 27800;
+    static constexpr int kCameraMask = 15;  // all four
+
+    // the camera helper ships next to the driver: quest_brightness\resources\qcam
+    static std::wstring HelperPath() {
+        HMODULE self = nullptr;
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           (LPCWSTR)&HelperPath, &self);
+        wchar_t path[MAX_PATH];
+        GetModuleFileNameW(self, path, MAX_PATH);
+        std::wstring p = path;
+        for (int i = 0; i < 3; i++) p = p.substr(0, p.find_last_of(L'\\'));  // up from bin\win64\x.dll
+        return p + L"\\resources\\qcam";
+    }
+
+    // calibration is remembered as numbers: f cx cy k0-k5 rot(9) pos(3) p0 p1, cameras split by ';'
+    static std::string CalToString(const CameraCal& c) {
+        std::string s;
+        char b[40];
+        auto add = [&](double d) { snprintf(b, sizeof b, "%.9g ", d); s += b; };
+        add(c.f); add(c.cx); add(c.cy);
+        for (double k : c.k) add(k);
+        for (auto& r : c.rot) for (double v : r) add(v);
+        for (double v : c.pos) add(v);
+        add(c.p[0]); add(c.p[1]);
+        return s;
+    }
+
+    static bool CalFromString(const std::string& s, CameraCal* c) {
+        double v[23];
+        const char* p = s.c_str();
+        for (int i = 0; i < 23; i++) {
+            char* e = nullptr;
+            v[i] = strtod(p, &e);
+            if (e == p) return false;
+            p = e;
+        }
+        c->f = v[0]; c->cx = v[1]; c->cy = v[2];
+        for (int i = 0; i < 6; i++) c->k[i] = v[3 + i];
+        for (int i = 0; i < 9; i++) c->rot[i / 3][i % 3] = v[9 + i];
+        for (int i = 0; i < 3; i++) c->pos[i] = v[18 + i];
+        c->p[0] = v[21]; c->p[1] = v[22];
+        return true;
+    }
+
+    // sets up the camera on steamvr's headset once passthrough is on and virtual desktop is in use
+    void SetupCamera() {
+        bool want;
+        {
+            std::lock_guard<std::mutex> lk(m_);
+            want = cfg_.passthrough;
+        }
+        passthrough_on_ = want;
+        if (!want || camera_.Ready() || camera_failed_) return;
+        if (!vdhook::Install()) return;
+
+        CVRPropertyHelpers* props = VRProperties();
+        PropertyContainerHandle_t h = props->TrackedDeviceToPropertyContainer(k_unTrackedDeviceIndex_Hmd);
+        if (h == k_ulInvalidPropertyContainer) return;
+        ETrackedPropertyError e = TrackedProp_Success;
+        if (props->GetInt32Property(h, Prop_DeviceClass_Int32, &e) != TrackedDeviceClass_HMD) return;
+
+        if (!camera_configured_) ConfigureCamera();
+        if (camera_.Setup(h)) {
+            vdhook::SetCamera(&camera_);
+            Log(cal_from_headset_ ? "using the headset's own camera calibration" : "using typical camera calibration for now");
+        } else {
+            camera_failed_ = true;
+        }
+    }
+
+    // the saved calibration from the headset, or typical values until it's been read
+    void ConfigureCamera() {
+        CameraCal cal[QuestCamera::kCams];
+        std::string saved = GetStr(key::calibration);
+        cal_from_headset_ = true;
+        size_t at = 0;
+        for (int c = 0; c < QuestCamera::kCams; c++) {
+            size_t semi = saved.find(';', at);
+            if (!CalFromString(saved.substr(at, semi == std::string::npos ? std::string::npos : semi - at), &cal[c]))
+                cal_from_headset_ = false;
+            at = semi == std::string::npos ? saved.size() : semi + 1;
+        }
+        if (!cal_from_headset_)
+            for (int c = 0; c < QuestCamera::kCams; c++) cal[c] = DefaultCalibration(c);
+        camera_.Configure(cal, GetInt(key::passthrough_distance_cm, 150) / 100.0);
+        camera_configured_ = true;
+    }
+
+    static bool RecvAll(SOCKET s, char* buf, int n) {
+        while (n > 0) {
+            int got = recv(s, buf, n, 0);
+            if (got <= 0) return false;
+            buf += got;
+            n -= got;
+        }
+        return true;
+    }
+
+    static SOCKET ConnectTo(const std::string& host, int port) {
+        addrinfo hints{}, *res = nullptr;
+        hints.ai_family = AF_INET;
+        hints.ai_socktype = SOCK_STREAM;
+        if (getaddrinfo(host.c_str(), std::to_string(port).c_str(), &hints, &res) != 0) return INVALID_SOCKET;
+        SOCKET s = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+        if (s != INVALID_SOCKET && connect(s, res->ai_addr, (int)res->ai_addrlen) != 0) {
+            closesocket(s);
+            s = INVALID_SOCKET;
+        }
+        freeaddrinfo(res);
+        if (s == INVALID_SOCKET) return s;
+        DWORD timeout = 3000;
+        setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char*)&timeout, sizeof timeout);
+        BOOL one = TRUE;
+        setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char*)&one, sizeof one);
+        return s;
+    }
+
+    // reads frames from the helper and hands them to steamvr, until it's no longer wanted
+    void ReceiveFrames(SOCKET s, int factor, int top_factor, int lead_ms) {
+        int factors[4];
+        for (int c = 0; c < 4; c++) factors[c] = (c == 0 || c == 3) ? top_factor : factor;
+        std::vector<uint8_t> cells[4];
+        bool have[4] = {};
+        LARGE_INTEGER fq;
+        QueryPerformanceFrequency(&fq);
+        const int64_t freq = fq.QuadPart;
+        int64_t offsets[150];
+        int noff = 0, ioff = 0;
+        uint32_t last32 = 0;
+        int64_t wraps = 0;
+        bool first = true;
+        int frames = 0;
+        static const char kMagic[] = "QC4FRAME";
+
+        while (!stop_ && passthrough_on_ && camera_.Wanted()) {
+            char hdr[13];
+            if (!RecvAll(s, hdr, 8)) return;
+            while (memcmp(hdr, kMagic, 8) != 0) {  // resync
+                memmove(hdr, hdr + 1, 7);
+                if (!RecvAll(s, hdr + 7, 1)) return;
+            }
+            if (!RecvAll(s, hdr + 8, 5)) return;
+            uint8_t mask = (uint8_t)hdr[8];
+            uint32_t stamp32;
+            memcpy(&stamp32, hdr + 9, 4);
+            for (int c = 0; c < 4; c++) {
+                if (!(mask & (1 << c))) continue;
+                int n = (QuestCamera::kRawW / factors[c]) * (QuestCamera::kRawH / factors[c]);
+                cells[c].resize((size_t)n);
+                if (!RecvAll(s, (char*)cells[c].data(), n)) return;
+                have[c] = true;
+            }
+            // a new picture goes out with each new frame from the lower pair, which do most of the work
+            if (!have[0] || !have[1] || !have[2] || !have[3] || !(mask & 6)) continue;
+
+            // headset clock -> this pc's: the quickest recent delivery is closest to the real offset
+            if (!first && stamp32 < last32 && last32 - stamp32 > 0x80000000u) wraps += 1LL << 32;
+            first = false;
+            last32 = stamp32;
+            int64_t stamp_ticks = (int64_t)(((double)wraps + stamp32) / 1000.0 * (double)freq);
+            LARGE_INTEGER now;
+            QueryPerformanceCounter(&now);
+            offsets[ioff] = now.QuadPart - stamp_ticks;
+            ioff = (ioff + 1) % 150;
+            if (noff < 150) noff++;
+            int64_t best = offsets[0];
+            for (int i = 1; i < noff; i++) best = std::min(best, offsets[i]);
+            int64_t capture = stamp_ticks + best - (int64_t)lead_ms * freq / 1000;
+
+            const uint8_t* pics[4] = {cells[0].data(), cells[1].data(), cells[2].data(), cells[3].data()};
+            camera_.PushFrame(pics, factors, capture);
+            last_real_frame_ = now.QuadPart;
+            if (++frames == 1) Log("passthrough is running");
+        }
+    }
+
+    // steamvr gives up on a camera that sends nothing for a while, so show plain gray while the
+    // real feed is starting up (connecting to the headset can take several seconds)
+    void PlaceholderLoop() {
+        LARGE_INTEGER fq;
+        QueryPerformanceFrequency(&fq);
+        while (!stop_) {
+            Sleep(100);
+            if (!passthrough_on_ || !camera_.Ready() || !camera_.Wanted()) continue;
+            LARGE_INTEGER now;
+            QueryPerformanceCounter(&now);
+            if (now.QuadPart - last_real_frame_ < fq.QuadPart / 2) continue;
+            camera_.PushPlaceholder(now.QuadPart);
+        }
+    }
+
+    // runs the camera helper on the headset while steamvr wants the camera, and feeds frames to it
+    void CameraLoop() {
+        WSADATA wsa;
+        WSAStartup(MAKEWORD(2, 2), &wsa);
+        Adb adb(&stop_);
+        std::string running_on, adb_path;
+        int running_factor = 0;
+        bool cal_read = false;
+        auto idle_since = Clock::now();
+
+        while (!stop_) {
+            Config cfg;
+            std::string serial;
+            {
+                std::unique_lock<std::mutex> lk(m_);
+                cv_.wait_for(lk, std::chrono::milliseconds(500), [this] { return stop_.load(); });
+                if (stop_) break;
+                cfg = cfg_;
+                serial = wear_serial_;
+                adb_path = cfg_.adb_path;
+            }
+            bool want = cfg.passthrough && camera_.Ready() && camera_.Wanted() && !serial.empty();
+            if (!want) {
+                if (!running_on.empty() && Clock::now() - idle_since > std::chrono::seconds(60)) {
+                    adb.StopCamera(running_on);
+                    running_on.clear();
+                    Log("stopped the camera helper, since nothing is using the camera");
+                }
+                continue;
+            }
+            if (!adb.Found() && !adb.Locate(cfg.adb_path)) continue;
+
+            if (!cal_read) {
+                cal_read = true;
+                std::string json = adb.ReadRootFile(serial, "/persist/calibration/camera_calibration.json");
+                std::string s;
+                bool ok = true;
+                for (int c = 0; c < QuestCamera::kCams && ok; c++) {
+                    CameraCal cal;
+                    ok = ParseCalibration(json, c, &cal);
+                    s += (c ? ";" : "") + CalToString(cal);
+                }
+                if (ok) {
+                    if (s != GetStr(key::calibration)) {
+                        VRSettings()->SetString(kSection, key::calibration, s.c_str());
+                        Log("read the headset's camera calibration; it'll be used from the next time steamvr starts");
+                    }
+                } else {
+                    Log("couldn't read the headset's camera calibration, so typical values are used");
+                }
+            }
+
+            int factors = cfg.passthrough_factor * 10 + cfg.passthrough_top_factor;
+            if (running_on != serial || running_factor != factors) {
+                Log("starting the camera helper on the headset");
+                if (!adb.StartCamera(serial, HelperPath(), cfg.passthrough_factor, cfg.passthrough_top_factor,
+                                     kCameraPort, kCameraMask)) {
+                    running_on.clear();
+                    std::unique_lock<std::mutex> lk(m_);
+                    cv_.wait_for(lk, std::chrono::seconds(5), [this] { return stop_.load(); });
+                    continue;
+                }
+                running_on = serial;
+                running_factor = factors;
+            }
+
+            auto addr = SplitAddress(serial);
+            std::string host = addr ? addr->first : "127.0.0.1";
+            if (!addr) adb.Forward(serial, kCameraPort);  // usb: through adb instead of wifi
+            SOCKET s = INVALID_SOCKET;
+            for (int i = 0; i < 3 && s == INVALID_SOCKET && !stop_; i++) {
+                s = ConnectTo(host, kCameraPort);
+                if (s == INVALID_SOCKET) Sleep(1000);
+            }
+            if (s == INVALID_SOCKET) {
+                Log("couldn't connect to the camera helper");
+                running_on.clear();
+                continue;
+            }
+            ReceiveFrames(s, cfg.passthrough_factor, cfg.passthrough_top_factor, cfg.passthrough_lead_ms);
+            if (!stop_ && camera_.Wanted()) Log("lost the camera feed, reconnecting");
+            closesocket(s);
+            idle_since = Clock::now();
+        }
+
+        if (!running_on.empty()) {
+            std::atomic<bool> no_cancel{false};
+            Adb a(&no_cancel);
+            if (a.Locate(adb_path)) a.StopCamera(running_on);
+        }
+        WSACleanup();
+    }
+
     static constexpr int kOffDelayMs = 1500;
 
     // shared between threads, guarded by m_
@@ -802,6 +1126,14 @@ private:
     int sent_percent_ = -1;  // last level the headset accepted
     std::thread worker_;
     std::thread wear_thread_;
+
+    // camera passthrough
+    QuestCamera camera_;
+    bool camera_failed_ = false;           // main thread
+    bool camera_configured_ = false, cal_from_headset_ = false;
+    std::atomic<bool> passthrough_on_{false};
+    std::thread camera_thread_, placeholder_thread_;
+    std::atomic<int64_t> last_real_frame_{0};  // qpc ticks
 };
 
 Provider g_provider;

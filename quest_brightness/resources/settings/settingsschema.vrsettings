@@ -122,6 +122,15 @@
 				"off_label": "Off"
 			},
 			{
+				"name": "/settings/driver_quest_brightness/camera_passthrough",
+				"control": "toggle",
+				"type": "bool",
+				"label": "Camera Passthrough",
+				"text": "Lets you see around you in SteamVR's Room View (double-click the system button), using all four of your headset's cameras. Only works through Virtual Desktop. Restart SteamVR after turning it on.",
+				"on_label": "On",
+				"off_label": "Off"
+			},
+			{
 				"name": "/settings/driver_quest_brightness/restore_on_exit",
 				"control": "toggle",
 				"type": "bool",

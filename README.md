@@ -21,6 +21,7 @@ This add-on dims the actual backlight, all the way down to 1% of full brightness
 - It can set your headset back to normal brightness when you close SteamVR, so the Quest's own menus aren't dim.
 - It can turn the screen off while you're not wearing the headset, and tell SteamVR and your games when you take it off, like an Index does. This works even if you've turned off the Quest's own sleep-when-removed setting.
 - It can run the headset's fan at full speed while SteamVR is open, faster than the Quest normally lets it go.
+- It can show your surroundings in SteamVR's Room View, using all four of the headset's cameras, like the Quest's own passthrough. See [Camera Passthrough](#camera-passthrough).
 
 Nothing is changed permanently. If you restart your headset, it goes back to normal brightness.
 
@@ -93,6 +94,7 @@ You'll find these in **SteamVR Settings → Quest Root Tools**.
 | **Smooth Changes** | Fades between brightness levels instead of jumping straight to the new one. |
 | **Screen Off When Taken Off** | Turns the screen off while you're not wearing the headset, and fades it back in when you put it on. |
 | **Tell SteamVR When It's Taken Off** | Lets SteamVR and your games know when you take the headset off, so they can pause and SteamVR's own idle settings work. |
+| **Camera Passthrough** | Lets you see around you in SteamVR's Room View, using the headset's cameras. Off unless you turn it on. See [Camera Passthrough](#camera-passthrough). |
 | **Fan Boost** | Runs the fan at full speed (about 10,000 rpm) while SteamVR is open. It's louder, but keeps the headset cooler. It goes back to normal when SteamVR closes. Off unless you turn it on. |
 | **Reset When SteamVR Closes** | Sets your headset back to normal brightness when you close SteamVR. |
 | **Find Headset** | If your headset is plugged in with USB, it switches it to wireless and saves its address. If not, it looks for your headset on your network. |
@@ -105,7 +107,19 @@ You'll find these in **SteamVR Settings → Quest Root Tools**.
 
 The buttons that open things (like **Enter Address Manually**) open on your PC's desktop. If you're in VR, you can see them through Virtual Desktop's desktop view.
 
-## Troubleshooting
+## Camera Passthrough
+
+Turn on **Camera Passthrough** in **SteamVR Settings → Quest Root Tools**, then restart SteamVR. Double-click the system button on your controller (or go to **Settings → Camera** in SteamVR) to open Room View, and you'll see around you.
+
+The picture is put together from all four of the headset's tracking cameras, the same way the Quest's own passthrough does it. Each eye gets its own view, taken from where that eye is, so it lines up with your surroundings and looks 3D. It's black and white, since that's what the cameras see, and it updates 25 times a second.
+
+- The very first time, it uses typical camera settings while it reads your headset's own calibration. Restart SteamVR once more after that and it'll line up as well as it can.
+- Things far away line up best. Your hands and anything else close to you will be a little out of place, because the cameras can't tell how far away things are.
+- Opening Room View can take a few seconds the first time in each session, and shows plain gray until the picture arrives.
+- It only works through Virtual Desktop.
+
+It uses a bit of extra Wi-Fi while Room View is open, and nothing while it isn't.
+
 
 **Status says *Root access needed*.** Open your root manager on the headset (like Magisk) and allow root access for **Shell**. Then select **Find Headset** again.
 
@@ -116,6 +130,10 @@ The buttons that open things (like **Enter Address Manually**) open on your PC's
 **Status says *Can't reach headset*.** Make sure your headset is on and using the same Wi-Fi as your PC. If it was restarted, plug it in and select **Find Headset** again.
 
 **Status says *Allow USB debugging*.** Put on your headset and accept the prompt. If you don't see one, unplug the cable and plug it back in.
+
+**Room View says *Camera communication failed*.** Make sure **Camera Passthrough** is on and you restarted SteamVR after turning it on. Close any camera viewer you have open on your PC, since only one thing can use the cameras at a time.
+
+**The screen stayed off after I closed SteamVR.** Put the headset on. If SteamVR closed while the screen was off, the headset turns it back on by itself once it sees you're wearing it.
 
 **It flashes bright for a moment sometimes.** That's normal when your refresh rate changes. The add-on sets the brightness back within about a fifth of a second.
 
@@ -130,7 +148,7 @@ Double-click `uninstall.cmd`, restart SteamVR, then delete the folder.
 The add-on also leaves small helper scripts on your headset. Restarting your headset stops them, and if you want them gone completely, run this with your headset connected:
 
 ```
-adb shell rm /data/local/tmp/quest_brightness_watch.sh /data/local/tmp/quest_brightness.pid /data/local/tmp/quest_fan_boost.sh /data/local/tmp/quest_fan.pid
+adb shell rm /data/local/tmp/quest_brightness_watch.sh /data/local/tmp/quest_brightness.pid /data/local/tmp/quest_fan_boost.sh /data/local/tmp/quest_fan.pid /data/local/tmp/quest_screen_off /data/local/tmp/qcam /data/local/tmp/qcam.log
 ```
 
 ## Building from source
@@ -167,7 +185,17 @@ The kernel re-sends the unscaled level whenever the refresh rate changes (`dsi_d
 
 The Quest's face sensor is handled by the headset's helper chip, which only reports "on" or "off". When the Quest's sleep setting is turned off, Meta's power service ignores it, but the sensor service still logs every change (`SensorService: Received Powerstate PROX_ON` / `PROX_OFF`). The add-on follows those lines with `adb logcat`, which doesn't need root. Taking the headset off only counts after a second and a half, so adjusting it doesn't blank the screen. The add-on also adds a `/proximity` input to the headset, which is what SteamVR uses to know whether a headset is being worn.
 
+When the screen is turned off, the add-on leaves a note on the headset (`/data/local/tmp/quest_screen_off`) with the brightness to go back to. If SteamVR closes or crashes before turning it back on, the watcher script sees the note, checks the face sensor's latest state in the log about once a second, and turns the screen back on once the headset has been worn for a few seconds.
+
 The fan driver limits the fan to the `max-rpm` in the device tree (7000), and pulls it back down within a few seconds if anything goes past it. Fan Boost runs a small script (`/data/local/tmp/quest_fan_boost.sh`) that writes full power (255) to the fan's `pwm` file every half second, which keeps it at about 10,000 rpm. When the script stops, the driver takes over again.
+
+#### Camera Passthrough
+
+The cameras are read by a small helper the add-on copies to the headset (`/data/local/tmp/qcam`). It borrows the camera buffers from the headset's sensors service once, then sends pictures to the PC over Wi-Fi (port 27800). Its source and a desktop camera viewer are in [`helper`](helper), along with how it works.
+
+SteamVR's Room View was made for the Valve Index, whose cameras are part of the headset itself. Here the headset belongs to Virtual Desktop's driver, so the add-on hooks Virtual Desktop's headset as SteamVR adds it (`IVRServerDriverHost::TrackedDeviceAdded`) and answers SteamVR's request for its `IVRCameraComponent_003`. To get there in time, the add-on loads with the headset drivers (`hmd_presence` in its manifest, and a high `loadPriority`). Frames go to SteamVR through the block queue Room View reads from (`/lighthouse/camera/raw_frames`, `IVRBlockQueue_005`), with each frame's capture time in its paths. The approach follows [openvr_camera_sim](https://github.com/Rectus/openvr_camera_sim).
+
+Each eye's picture is a 640x640 pinhole view from that eye, 110° across. For every pixel, the add-on works out where that direction lands in each camera, assuming everything is 1.5 m away (`passthrough_distance_cm`). It uses each camera's position, lens and fisheye distortion (Meta's Fisheye62) from the headset's factory calibration (`/persist/calibration/camera_calibration.json`). Each eye mostly uses the lower camera on its own side, and the others fill in where it can't see. Cameras fade into each other near the edges of their view, and their brightness is matched where they overlap, since each one sets its own exposure. All of that goes into a lookup table once, so each frame is a quick blend. The upper cameras are sent at half size (`passthrough_top_factor`), since they only fill the edges.
 
 Nothing on the headset's system partitions is touched, and everything resets when the headset restarts.
 

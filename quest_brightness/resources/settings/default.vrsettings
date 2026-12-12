@@ -1,5 +1,6 @@
 {
 	"driver_quest_brightness": {
+		"loadPriority": 100,
 		"control_brightness": true,
 		"status": 0,
 		"brightness": 100,
@@ -15,6 +16,7 @@
 		"smooth_changes": true,
 		"display_off_when_removed": true,
 		"report_wear_to_steamvr": true,
-		"fan_boost": false
+		"fan_boost": false,
+		"camera_passthrough": false
 	}
 }

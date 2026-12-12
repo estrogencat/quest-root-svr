@@ -52,6 +52,16 @@ public:
     bool StartFanBoost(const std::string& serial);
     void StopFanBoost(const std::string& serial);
 
+    // starts the camera helper (qcam) on the headset: it hands over the camera images once, then
+    // serves the chosen cameras (bit per camera) on a tcp port over wifi
+    bool StartCamera(const std::string& serial, const std::wstring& local_binary, int factor, int top_factor, int port,
+                     int mask);
+    void StopCamera(const std::string& serial);
+    // makes a port on the headset reachable on this pc's localhost (for usb)
+    bool Forward(const std::string& serial, int port);
+    // a file on the headset, read as root (empty if it couldn't be read)
+    std::string ReadRootFile(const std::string& serial, const std::string& path);
+
     // follows the face sensor through the headset's log, which works without root.
     // calls on_change(worn) with the last known state first, then on every change, until the
     // connection drops or cancel becomes true.

@@ -296,3 +296,49 @@ bool Adb::EnableWireless(const std::string& serial, int port) {
     ProcResult r = Run("-s " + serial + " tcpip " + std::to_string(port), 8000);
     return r.ran && !r.timed_out && r.out.find("restarting") != std::string::npos;
 }
+
+static const char kCameraPath[] = "/data/local/tmp/qcam";
+static const char kCameraLog[] = "/data/local/tmp/qcam.log";
+// stops every running copy of the helper, found by process name
+static const char kKillCamera[] =
+    "for p in /proc/[0-9]*; do [ \\\"$(cat $p/comm 2>/dev/null)\\\" = qcam ] && kill -9 ${p##*/}; done; true";
+
+bool Adb::StartCamera(const std::string& serial, const std::wstring& local_binary, int factor, int top_factor, int port,
+                      int mask) {
+    StopCamera(serial);
+    ProcResult r = Run("-s " + serial + " push \"" + Narrow(local_binary) + "\" " + kCameraPath, 15000);
+    if (r.out.find("pushed") == std::string::npos) {
+        Log("couldn't copy the camera helper to the headset: %s", r.out.c_str());
+        return false;
+    }
+    char cmd[256];
+    snprintf(cmd, sizeof cmd, "chmod 755 %s; nohup %s net %d %d %d %d >%s 2>&1 &", kCameraPath, kCameraPath, factor,
+             port, mask, top_factor, kCameraLog);
+    r = Run("-s " + serial + " shell \"su -c '" + cmd + "'\"", 8000);
+    if (!r.ran || r.timed_out) return false;
+    // it injects into the sensors service and then starts listening
+    for (int i = 0; i < 20; i++) {
+        if (cancel_ && *cancel_) return false;
+        Sleep(300);
+        r = Run("-s " + serial + " shell cat " + kCameraLog, 5000);
+        if (r.out.find("QCAM_LISTENING") != std::string::npos) return true;
+        if (r.out.find("not found") != std::string::npos || r.out.find("failed") != std::string::npos) break;
+    }
+    Log("the camera helper didn't start: %s", r.out.c_str());
+    return false;
+}
+
+void Adb::StopCamera(const std::string& serial) {
+    Run("-s " + serial + " shell \"su -c '" + std::string(kKillCamera) + "'\"", 8000);
+}
+
+std::string Adb::ReadRootFile(const std::string& serial, const std::string& path) {
+    ProcResult r = Run("-s " + serial + " shell \"su -c 'cat " + path + "'\"", 8000);
+    return r.ran && !r.timed_out && r.exit_code == 0 ? r.out : "";
+}
+
+bool Adb::Forward(const std::string& serial, int port) {
+    std::string p = "tcp:" + std::to_string(port);
+    ProcResult r = Run("-s " + serial + " forward " + p + " " + p, 8000);
+    return r.ran && !r.timed_out && r.exit_code == 0;
+}

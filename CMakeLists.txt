@@ -12,6 +12,8 @@ add_library(driver_quest_brightness SHARED
     src/address_dialog.cpp
     src/headset_finder.cpp
     src/util.cpp
+    src/quest_camera.cpp
+    src/vd_hook.cpp
 )
 target_include_directories(driver_quest_brightness SYSTEM PRIVATE third_party/openvr)
 target_compile_definitions(driver_quest_brightness PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)

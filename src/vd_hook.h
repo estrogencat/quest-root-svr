@@ -1,0 +1,17 @@
+#pragma once
+
+// virtual desktop's headset doesn't offer a camera, so this wraps its GetComponent to hand steamvr
+// ours instead. it patches one entry in virtual desktop's class table, in memory only.
+namespace vdhook {
+
+// finds virtual desktop's headset class and wraps it. safe to call again; true once it's in place.
+bool Install();
+
+// steamvr asks a headset for its camera once, as it's added. this catches the headset being added
+// (by the oculus driver, wrapped by virtual desktop) so the wrap is in place before that happens.
+void WatchDeviceAdded();
+
+// what to give steamvr when it asks the headset for a camera (null for nothing)
+void SetCamera(void* camera_component);
+
+}  // namespace vdhook
