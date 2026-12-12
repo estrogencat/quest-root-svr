@@ -95,6 +95,7 @@ You'll find these in **SteamVR Settings → Quest Root Tools**.
 | **Screen Off When Taken Off** | Turns the screen off while you're not wearing the headset, and fades it back in when you put it on. |
 | **Tell SteamVR When It's Taken Off** | Lets SteamVR and your games know when you take the headset off, so they can pause and SteamVR's own idle settings work. |
 | **Camera Passthrough** | Lets you see around you in SteamVR's Room View, using the headset's cameras. Quest 2 only for now. Off unless you turn it on. See [Camera Passthrough](#camera-passthrough). |
+| **Passthrough Timing** | How far back in time the cameras' pictures are assumed to be taken. If Room View smears or wobbles when you move your head, try changing this until it feels steadiest. |
 | **Fan Boost** | Runs the fan at full speed (about 10,000 rpm) while SteamVR is open. It's louder, but keeps the headset cooler. It goes back to normal when SteamVR closes. Off unless you turn it on. |
 | **Reset When SteamVR Closes** | Sets your headset back to normal brightness when you close SteamVR. |
 | **Find Headset** | If your headset is plugged in with USB, it switches it to wireless and saves its address. If not, it looks for your headset on your network. |
@@ -120,6 +121,8 @@ The picture is put together from all four of the headset's tracking cameras, the
 - Things far away line up best. Your hands and anything else close to you will be a little out of place, because the cameras can't tell how far away things are.
 - Opening Room View can take a few seconds the first time in each session, and shows plain gray until the picture arrives.
 - It only works through Virtual Desktop.
+
+If the view smears or wobbles when you move your head, try **Passthrough Timing** in the add-on's settings. It changes right away, so you can tune it with Room View open.
 
 It uses a bit of extra Wi-Fi while Room View is open, and nothing while it isn't.
 
@@ -190,15 +193,15 @@ The Quest's face sensor is handled by the headset's helper chip, which only repo
 
 When the screen is turned off, the add-on leaves a note on the headset (`/data/local/tmp/quest_screen_off`) with the brightness to go back to. If SteamVR closes or crashes before turning it back on, the watcher script sees the note, checks the face sensor's latest state in the log about once a second, and turns the screen back on once the headset has been worn for a few seconds.
 
-The fan driver limits the fan to the `max-rpm` in the device tree (7000), and pulls it back down within a few seconds if anything goes past it. Fan Boost runs a small script (`/data/local/tmp/quest_fan_boost.sh`) that writes full power (255) to the fan's `pwm` file every half second, which keeps it at about 10,000 rpm. When the script stops, the driver takes over again.
+The fan driver limits the fan to the `max-rpm` in the device tree (7000), and pulls it back down within a few seconds if anything goes past it. Fan Boost runs a small script (`/data/local/tmp/quest_fan_boost.sh`) that writes full power (255) to the fan's `pwm` file every half second, which keeps it at about 10,000 rpm. When the script stops, the driver takes over again. If SteamVR closes without the add-on getting to stop it (for example when another add-on crashes SteamVR), the script notices the add-on hasn't checked in for 3 minutes and stops by itself.
 
 #### Camera Passthrough
 
 The cameras are read by a small helper the add-on copies to the headset (`/data/local/tmp/qcam`). It borrows the camera buffers from the headset's sensors service once, then sends pictures to the PC over Wi-Fi (port 27800). Its source and a desktop camera viewer are in [`helper`](helper), along with how it works.
 
-SteamVR's Room View was made for the Valve Index, whose cameras are part of the headset itself. Here the headset belongs to Virtual Desktop's driver, so the add-on hooks Virtual Desktop's headset as SteamVR adds it (`IVRServerDriverHost::TrackedDeviceAdded`) and answers SteamVR's request for its `IVRCameraComponent_003`. To get there in time, the add-on loads with the headset drivers (`hmd_presence` in its manifest, and a high `loadPriority`). Frames go to SteamVR through the block queue Room View reads from (`/lighthouse/camera/raw_frames`, `IVRBlockQueue_005`), with each frame's capture time in its paths. The approach follows [openvr_camera_sim](https://github.com/Rectus/openvr_camera_sim).
+SteamVR's Room View was made for the Valve Index, whose cameras are part of the headset itself. Here the headset belongs to Virtual Desktop's driver, so the add-on hooks Virtual Desktop's headset as SteamVR adds it (`IVRServerDriverHost::TrackedDeviceAdded`) and answers SteamVR's request for its `IVRCameraComponent_003`. To get there in time, the add-on loads with the headset drivers (`hmd_presence` in its manifest, and a high `loadPriority`). Frames go to SteamVR as YUYV (like the Index sends them, which SteamVR's edge and ghost styles need) through the block queue Room View reads from (`/lighthouse/camera/raw_frames`, `IVRBlockQueue_005`), with each frame's capture time in its paths. The approach follows [openvr_camera_sim](https://github.com/Rectus/openvr_camera_sim).
 
-Each eye's picture is a 640x640 pinhole view from that eye, 110° across. For every pixel, the add-on works out where that direction lands in each camera, assuming everything is 1.5 m away (`passthrough_distance_cm`). It uses each camera's position, lens and fisheye distortion (Meta's Fisheye62) from the headset's factory calibration (`/persist/calibration/camera_calibration.json`). Each eye mostly uses the lower camera on its own side, and the others fill in where it can't see. Cameras fade into each other near the edges of their view, and their brightness is matched where they overlap, since each one sets its own exposure. All of that goes into a lookup table once, so each frame is a quick blend. The upper cameras are sent at half size (`passthrough_top_factor`), since they only fill the edges.
+Each eye's picture is a 960x960 pinhole view (the same size as the Index's camera) from that eye, 110° across. For every pixel, the add-on works out where that direction lands in each camera, assuming everything is 1.5 m away (`passthrough_distance_cm`). It uses each camera's position, lens and fisheye distortion (Meta's Fisheye62) from the headset's factory calibration (`/persist/calibration/camera_calibration.json`). Each eye mostly uses the lower camera on its own side, and the others fill in where it can't see. Cameras fade into each other near the edges of their view, and their brightness is matched where they overlap, since each one sets its own exposure. All of that goes into a lookup table once, so each frame is a quick blend. The upper cameras are sent at half size (`passthrough_top_factor`), since they only fill the edges.
 
 Nothing on the headset's system partitions is touched, and everything resets when the headset restarts.
 

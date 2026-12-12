@@ -33,20 +33,24 @@ class QuestCamera : public vr::IVRCameraComponent {
 public:
     static constexpr int kCams = 4;
     static constexpr int kRawW = 640, kRawH = 480;  // what the sensors give
-    static constexpr int kEyeW = 640, kEyeH = 640;  // each eye's picture
+    static constexpr int kEyeW = 960, kEyeH = 960;  // each eye's picture, the same as the index's camera
     static constexpr double kEyeFovDeg = 110;       // across each eye's picture
 
-    // the lens side, so steamvr can ask about the camera as soon as the headset is added
-    void Configure(const CameraCal cams[kCams], double distance_m);
+    // the lens side, so steamvr can ask about the camera as soon as the headset is added.
+    // yuyv sends frames the way the index's camera does (2 bytes a pixel), instead of rgbx.
+    void Configure(const CameraCal cams[kCams], double distance_m, bool yuyv);
     // sets the headset's camera properties and makes the frame queue. call once, after Configure.
     bool Setup(vr::PropertyContainerHandle_t hmd);
     bool Ready() const { return queue_ != 0; }
 
     // new pictures from the headset (one per camera, raw orientation). camera i is
-    // kRawW/factor[i] x kRawH/factor[i]. capture_ticks is when they were taken (QueryPerformanceCounter).
-    void PushFrame(const uint8_t* const cams[kCams], const int factor[kCams], int64_t capture_ticks);
+    // kRawW/factor[i] x kRawH/factor[i]. zoom scales the view (1 = as calibrated).
+    // capture_ticks is when they were taken (QueryPerformanceCounter).
+    void PushFrame(const uint8_t* const cams[kCams], const int factor[kCams], double zoom, int64_t capture_ticks);
     // plain gray, while the real pictures are on their way
     void PushPlaceholder(int64_t ticks);
+    // steamvr is closing: stop handing over frames
+    void Close() { closing_ = true; }
 
     // steamvr has the camera running (room view or an app is using it)
     bool Wanted() const { return active_ && !paused_; }
@@ -86,10 +90,13 @@ private:
         int a, b;
         std::vector<std::pair<uint32_t, uint32_t>> at;
     };
-    void BuildLut(const int factor[kCams]);
+    void BuildLut(const int factor[kCams], double zoom);
     void UpdateGains(const uint8_t* const cams[kCams]);
-    void Render(const uint8_t* const cams[kCams], uint32_t* out) const;  // both eyes, side by side
-    uint32_t* Acquire(vr::PropertyContainerHandle_t* block);
+    void Render(const uint8_t* const cams[kCams], uint8_t* out) const;  // both eyes, side by side
+    vr::ECameraVideoStreamFormat Format() const { return yuyv_ ? vr::CVS_FORMAT_YUYV16 : vr::CVS_FORMAT_RGBX32; }
+    int Bpp() const { return yuyv_ ? 2 : 4; }
+    int FrameBytes() const { return kEyeW * 2 * kEyeH * Bpp(); }
+    uint8_t* Acquire(vr::PropertyContainerHandle_t* block);
     void Submit(vr::PropertyContainerHandle_t block, int64_t capture_ticks);
     int64_t Now() const;
     double Focal() const;
@@ -104,10 +111,13 @@ private:
     uint64_t seq_ = 0;
     std::mutex push_m_;
     int lut_factor_[kCams]{};
+    double lut_zoom_ = 0;
     int raw_w_[kCams]{};
     std::vector<Tap> lut_[2];  // 2 taps per eye pixel
     std::vector<Overlap> overlaps_;
     double gain_[kCams] = {1, 1, 1, 1};
     uint8_t tone_[kCams][256]{};
     int frames_ = 0;
+    bool yuyv_ = true;
+    std::atomic<bool> closing_{false};
 };

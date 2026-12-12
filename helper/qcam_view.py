@@ -26,8 +26,7 @@ def adb(serial, *args, **kw):
 
 
 def kill_stragglers(serial):
-    adb(serial, "shell", "su -c 'for p in /proc/[0-9]*; do "
-        "[ \"$(cat $p/comm 2>/dev/null)\" = qcam ] && kill -9 ${p##*/} 2>/dev/null; done; true'")
+    adb(serial, "shell", "su -c 'pkill -9 -x qcam; true'")
 
 
 def start_device(serial, factor, port, direct=False):

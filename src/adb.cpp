@@ -237,14 +237,27 @@ static const char kWatcherPath[] = "/data/local/tmp/quest_brightness_watch.sh";
 
 // the driver's own speed control pulls the fan back down to its 7000 rpm limit within a few
 // seconds, so this keeps writing full power straight to it. that runs it at about 10000 rpm.
+// steamvr can close without the add-on getting to stop it (another add-on crashing it, say), so
+// the add-on touches a file now and then, and this stops by itself once that's gone quiet.
 static const char kFanScript[] = R"SH(#!/system/bin/sh
 pidf=/data/local/tmp/quest_fan.pid
+alive=/data/local/tmp/quest_fan.alive
 if [ -f $pidf ] && grep -q quest_fan /proc/$(cat $pidf)/cmdline 2>/dev/null; then exit 0; fi
 p=
 for h in /sys/class/hwmon/hwmon*; do [ "$(cat $h/name 2>/dev/null)" = pwmfan ] && p=$h/pwm; done
 [ -n "$p" ] || exit 1
 echo $$ > $pidf
-while :; do echo 255 > $p; sleep 0.5; done
+touch $alive
+n=0
+while :; do
+  echo 255 > $p
+  sleep 0.5
+  n=$((n+1))
+  if [ $((n % 20)) = 0 ] && [ $(( $(date +%s) - $(stat -c %Y $alive 2>/dev/null || echo 0) )) -gt 180 ]; then
+    rm -f $pidf $alive
+    exit 0
+  fi
+done
 )SH";
 static const char kFanPath[] = "/data/local/tmp/quest_fan_boost.sh";
 
@@ -264,8 +277,9 @@ bool Adb::RunScript(const std::string& serial, const char* script, const std::st
     ProcResult r = Run("-s " + serial + " push \"" + Narrow(local) + "\" " + tmp, 8000);
     DeleteFileW(local.c_str());
     if (r.out.find("pushed") == std::string::npos) return false;
-    r = Run("-s " + serial + " shell \"su -c 'mv " + tmp + " " + remote + " && nohup sh " + remote +
-                " >/dev/null 2>&1 &'\"",
+    // only the script goes in the background, cut off from adb's session, or adb waits for it
+    r = Run("-s " + serial + " shell \"su -c 'mv " + tmp + " " + remote + " || exit 1; nohup sh " + remote +
+                " </dev/null >/dev/null 2>&1 &'\"",
             8000);
     return r.ran && !r.timed_out;
 }
@@ -280,7 +294,14 @@ bool Adb::StartWatcher(const std::string& serial) {
     return RunScript(serial, kWatcherScript, kWatcherPath);
 }
 void Adb::StopWatcher(const std::string& serial) { KillScript(serial, "/data/local/tmp/quest_brightness.pid"); }
-bool Adb::StartFanBoost(const std::string& serial) { return RunScript(serial, kFanScript, kFanPath); }
+// replaces any copy left running from before, so an updated script takes over
+bool Adb::StartFanBoost(const std::string& serial) {
+    StopFanBoost(serial);
+    return RunScript(serial, kFanScript, kFanPath);
+}
+void Adb::KeepFanBoost(const std::string& serial) {
+    Run("-s " + serial + " shell \"su -c 'touch /data/local/tmp/quest_fan.alive'\"", 5000);
+}
 void Adb::StopFanBoost(const std::string& serial) { KillScript(serial, "/data/local/tmp/quest_fan.pid"); }
 
 std::string Adb::WifiIp(const std::string& serial) {
@@ -301,7 +322,7 @@ static const char kCameraPath[] = "/data/local/tmp/qcam";
 static const char kCameraLog[] = "/data/local/tmp/qcam.log";
 // stops every running copy of the helper, found by process name
 static const char kKillCamera[] =
-    "for p in /proc/[0-9]*; do [ \\\"$(cat $p/comm 2>/dev/null)\\\" = qcam ] && kill -9 ${p##*/}; done; true";
+    "pkill -9 -x qcam; true";
 
 bool Adb::StartCamera(const std::string& serial, const std::wstring& local_binary, int factor, int top_factor, int port,
                       int mask) {

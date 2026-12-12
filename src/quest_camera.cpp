@@ -127,7 +127,8 @@ int64_t QuestCamera::Now() const {
 
 double QuestCamera::Focal() const { return (kEyeW / 2.0) / std::tan(kEyeFovDeg * 3.14159265358979 / 360.0); }
 
-void QuestCamera::Configure(const CameraCal cams[kCams], double distance_m) {
+void QuestCamera::Configure(const CameraCal cams[kCams], double distance_m, bool yuyv) {
+    yuyv_ = yuyv;
     LARGE_INTEGER f;
     QueryPerformanceFrequency(&f);
     freq_ = f.QuadPart;
@@ -154,7 +155,7 @@ bool QuestCamera::Setup(PropertyContainerHandle_t h) {
     props->SetInt32Property(h, Prop_NumCameras_Int32, 2);  // one per eye
     props->SetInt32Property(h, Prop_CameraFrameLayout_Int32,
                             EVRTrackedCameraFrameLayout_Stereo | EVRTrackedCameraFrameLayout_HorizontalLayout);
-    props->SetInt32Property(h, Prop_CameraStreamFormat_Int32, CVS_FORMAT_RGBX32);
+    props->SetInt32Property(h, Prop_CameraStreamFormat_Int32, Format());
     props->SetBoolProperty(h, Prop_AllowCameraToggle_Bool, true);
     props->SetBoolProperty(h, Prop_SupportsRoomViewDepthProjection_Bool, false);
     props->SetBoolProperty(h, Prop_AllowLightSourceFrequency_Bool, false);
@@ -193,7 +194,7 @@ bool QuestCamera::Setup(PropertyContainerHandle_t h) {
         return false;
     }
     PropertyContainerHandle_t queue = 0;
-    EBlockQueueError qe = q->Create(&queue, "/lighthouse/camera/raw_frames", kEyeW * 2 * kEyeH * 4, 512, 4, 0);
+    EBlockQueueError qe = q->Create(&queue, "/lighthouse/camera/raw_frames", FrameBytes(), 512, 4, 0);
     if (qe != BlockQueueError_None) {
         Log("couldn't make the camera frame queue (error %d)", (int)qe);
         return false;
@@ -213,10 +214,10 @@ bool QuestCamera::Setup(PropertyContainerHandle_t h) {
         w.pvBuffer = &v;
         return paths->WritePathBatch(queue, &w, 1);
     };
-    write_int("/format", CVS_FORMAT_RGBX32);
+    write_int("/format", Format());
     write_int("/width", kEyeW * 2);
     write_int("/height", kEyeH);
-    write_int("/frame_format", CVS_FORMAT_RGBX32);
+    write_int("/frame_format", Format());
     write_int("/frame_width", kEyeW * 2);
     write_int("/frame_height", kEyeH);
 
@@ -232,8 +233,10 @@ bool QuestCamera::Setup(PropertyContainerHandle_t h) {
     return true;
 }
 
-void QuestCamera::BuildLut(const int factor[kCams]) {
-    const double fs = Focal();
+void QuestCamera::BuildLut(const int factor[kCams], double zoom) {
+    // steamvr is told the plain focal length; zoom only changes what's drawn, so it can be tuned live
+    const double fs = Focal() * zoom;
+    lut_zoom_ = zoom;
     const int n = kEyeW * kEyeH;
     overlaps_.clear();
     for (int c = 0; c < kCams; c++) {
@@ -332,34 +335,38 @@ void QuestCamera::UpdateGains(const uint8_t* const cams[kCams]) {
     }
 }
 
-uint32_t* QuestCamera::Acquire(PropertyContainerHandle_t* block) {
+uint8_t* QuestCamera::Acquire(PropertyContainerHandle_t* block) {
     uint8_t* buf = nullptr;
     *block = 0;
+    // with nothing reading, the queue never frees up and this would wait forever
+    bool reader = false;
+    if (closing_ || VRBlockQueue()->QueueHasReader(queue_, &reader) != BlockQueueError_None || !reader) return nullptr;
     if (VRBlockQueue()->AcquireWriteOnlyBlock(queue_, block, (void**)&buf) != BlockQueueError_None) return nullptr;
-    return (uint32_t*)buf;
+    return buf;
 }
 
-void QuestCamera::PushFrame(const uint8_t* const cams[kCams], const int factor[kCams], int64_t capture_ticks) {
+void QuestCamera::PushFrame(const uint8_t* const cams[kCams], const int factor[kCams], double zoom, int64_t capture_ticks) {
     if (!queue_ || !Wanted()) return;
     std::lock_guard<std::mutex> lk(push_m_);
-    if (memcmp(factor, lut_factor_, sizeof lut_factor_) != 0) {
-        BuildLut(factor);
-        Log("passthrough: built the view from all four cameras");
+    if (memcmp(factor, lut_factor_, sizeof lut_factor_) != 0 || zoom != lut_zoom_) {
+        bool first = lut_zoom_ == 0;
+        BuildLut(factor, zoom);
+        if (first) Log("passthrough: built the view from all four cameras");
     }
     if (frames_++ % 5 == 0) UpdateGains(cams);
 
     PropertyContainerHandle_t block;
-    uint32_t* out = Acquire(&block);
+    uint8_t* out = Acquire(&block);
     if (!out) return;
     Render(cams, out);
     Submit(block, capture_ticks);
 }
 
-void QuestCamera::Render(const uint8_t* const cams[kCams], uint32_t* out) const {
+void QuestCamera::Render(const uint8_t* const cams[kCams], uint8_t* out) const {
     for (int e = 0; e < 2; e++) {
         const Tap* t = lut_[e].data();
         for (int j = 0; j < kEyeH; j++) {
-            uint32_t* o = out + (size_t)j * kEyeW * 2 + e * kEyeW;
+            uint8_t* o = out + ((size_t)j * kEyeW * 2 + e * kEyeW) * Bpp();
             for (int i = 0; i < kEyeW; i++, t += 2) {
                 int sum = 0;
                 for (int k = 0; k < 2; k++) {
@@ -373,7 +380,10 @@ void QuestCamera::Render(const uint8_t* const cams[kCams], uint32_t* out) const 
                     sum += tone_[tp.cam][val] * tp.weight;
                 }
                 uint32_t g = (uint32_t)((sum + 127) / 255);
-                o[i] = g | (g << 8) | (g << 16) | 0xff000000u;
+                if (yuyv_)
+                    ((uint16_t*)o)[i] = (uint16_t)(g | 0x8000);  // brightness, with no color
+                else
+                    ((uint32_t*)o)[i] = g | (g << 8) | (g << 16) | 0xff000000u;
             }
         }
     }
@@ -383,14 +393,17 @@ void QuestCamera::PushPlaceholder(int64_t ticks) {
     if (!queue_ || !Wanted()) return;
     std::lock_guard<std::mutex> lk(push_m_);
     PropertyContainerHandle_t block;
-    uint32_t* out = Acquire(&block);
+    uint8_t* out = Acquire(&block);
     if (!out) return;
-    std::fill(out, out + (size_t)kEyeW * 2 * kEyeH, 0xff404040u);
+    if (yuyv_)
+        std::fill((uint16_t*)out, (uint16_t*)out + (size_t)kEyeW * 2 * kEyeH, (uint16_t)0x8040);
+    else
+        std::fill((uint32_t*)out, (uint32_t*)out + (size_t)kEyeW * 2 * kEyeH, 0xff404040u);
     Submit(block, ticks);
 }
 
 void QuestCamera::Submit(PropertyContainerHandle_t block, int64_t capture_ticks) {
-    int32_t size = kEyeW * 2 * kEyeH * 4;
+    int32_t size = FrameBytes();
     uint64_t seq = seq_++ % 16;
     double mono = (double)capture_ticks / (double)freq_;
     uint64_t ticks = (uint64_t)capture_ticks;
@@ -425,14 +438,14 @@ bool QuestCamera::GetCameraFrameDimensions(ECameraVideoStreamFormat, uint32_t* w
 
 bool QuestCamera::GetCameraFrameBufferingRequirements(int* queue_size, uint32_t* data_size) {
     *queue_size = 4;
-    *data_size = kEyeW * 2 * kEyeH * 4;
+    *data_size = FrameBytes();
     return true;
 }
 
 // steamvr hands over buffers here, but reads frames from the block queue instead
 bool QuestCamera::SetCameraFrameBuffering(int count, void**, uint32_t) { return count >= 1; }
 bool QuestCamera::SetCameraVideoStreamFormat(ECameraVideoStreamFormat) { return true; }
-ECameraVideoStreamFormat QuestCamera::GetCameraVideoStreamFormat() { return CVS_FORMAT_RGBX32; }
+ECameraVideoStreamFormat QuestCamera::GetCameraVideoStreamFormat() { return Format(); }
 
 bool QuestCamera::StartVideoStream() {
     if (!active_) Log("steamvr started the camera");

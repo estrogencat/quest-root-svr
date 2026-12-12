@@ -24,6 +24,7 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <functional>
 #include <vector>
 
 using namespace vr;
@@ -64,8 +65,10 @@ constexpr char fan_boost[] = "fan_boost";
 constexpr char passthrough[] = "camera_passthrough";
 constexpr char passthrough_factor[] = "passthrough_factor";      // hidden: 1 = full size, 2 = half
 constexpr char passthrough_top_factor[] = "passthrough_top_factor";  // hidden: same, for the upper cameras
-constexpr char passthrough_lead_ms[] = "passthrough_lead_ms";    // hidden: camera delay correction
+constexpr char passthrough_lead_ms[] = "passthrough_lead_ms";    // camera delay correction
+constexpr char passthrough_size[] = "passthrough_size";          // hidden: percent
 constexpr char passthrough_distance_cm[] = "passthrough_distance_cm";  // hidden: how far away things are assumed to be
+constexpr char passthrough_rgbx[] = "passthrough_rgbx";  // hidden: older frame format, in case yuyv misbehaves
 constexpr char calibration[] = "camera_calibration";             // hidden, remembered between launches
 }  // namespace key
 
@@ -120,7 +123,7 @@ int GainToBacklight(float g) {
 }
 
 std::string GetStr(const char* k, const char* def = "") {
-    char buf[512] = {};
+    char buf[4096] = {};  // the camera calibration is long
     EVRSettingsError e = VRSettingsError_None;
     VRSettings()->GetString(kSection, k, buf, sizeof buf, &e);
     return e == VRSettingsError_None ? buf : def;
@@ -179,7 +182,8 @@ struct Config {
     bool passthrough = false;
     int passthrough_factor = 1;
     int passthrough_top_factor = 2;
-    int passthrough_lead_ms = 10;
+    int passthrough_lead_ms = 18;
+    int passthrough_size = 100;
 
     bool operator==(const Config& o) const {
         return ip == o.ip && port == o.port && auto_find == o.auto_find && reapply_seconds == o.reapply_seconds &&
@@ -187,7 +191,7 @@ struct Config {
                smooth == o.smooth && off_when_removed == o.off_when_removed && tell_steamvr == o.tell_steamvr &&
                fan_boost == o.fan_boost && passthrough == o.passthrough &&
                passthrough_factor == o.passthrough_factor && passthrough_top_factor == o.passthrough_top_factor &&
-               passthrough_lead_ms == o.passthrough_lead_ms;
+               passthrough_lead_ms == o.passthrough_lead_ms && passthrough_size == o.passthrough_size;
     }
     std::string Address() const { return ip.empty() ? "" : ip + ":" + std::to_string(port); }
 };
@@ -235,40 +239,51 @@ public:
     }
 
     void Cleanup() override {
+        Log("steamvr is closing, cleaning up");
         {
             std::lock_guard<std::mutex> lk(m_);
             stop_ = true;
         }
         cv_.notify_all();
         wear_cancel_ = true;
-        if (worker_.joinable()) worker_.join();
-        if (wear_thread_.joinable()) wear_thread_.join();
-        if (camera_thread_.joinable()) camera_thread_.join();
-        if (placeholder_thread_.joinable()) placeholder_thread_.join();
-        vdhook::SetCamera(nullptr);
-        dialog_.Close();
+        camera_.Close();
 
-        // put the headset back to normal so its own menus aren't dim
-        // (with it off, the watcher keeps running so the level survives refresh changes)
-        if (!fan_for_.empty()) {
+        // steamvr gives drivers about 10 seconds to close before it gives up on them, so put the
+        // headset back to normal first, then wait for the threads only briefly
+        std::string camera_on;
+        {
+            std::lock_guard<std::mutex> lk(m_);
+            camera_on = camera_on_;
+        }
+        {
             std::atomic<bool> no_cancel{false};
             Adb adb(&no_cancel);
             if (adb.Locate(cfg_.adb_path)) {
-                adb.StopFanBoost(fan_for_);
-                Log("stopped the fan boost");
+                if (!fan_for_.empty()) {
+                    adb.StopFanBoost(fan_for_);
+                    Log("stopped the fan boost");
+                }
+                // the screen is always turned back on if it was off for being taken off.
+                // (with reset off, the watcher keeps running so the level survives refresh changes)
+                bool screen_off = sent_percent_ == 0;
+                if ((cfg_.restore_on_exit || screen_off) && !serial_.empty()) {
+                    int to = cfg_.restore_on_exit ? 100 : std::max(want_percent_, 1);
+                    if (cfg_.restore_on_exit && !watcher_for_.empty()) adb.StopWatcher(watcher_for_);
+                    if (sent_percent_ != to && adb.SetBrightness(serial_, to)) Log("set the headset back to %d%%", to);
+                }
+                if (!camera_on.empty()) adb.StopCamera(camera_on);
             }
         }
-        // the screen is always turned back on if it was off for being taken off
-        bool screen_off = sent_percent_ == 0;
-        if ((cfg_.restore_on_exit || screen_off) && !serial_.empty()) {
-            std::atomic<bool> no_cancel{false};
-            Adb adb(&no_cancel);
-            if (adb.Locate(cfg_.adb_path)) {
-                int to = cfg_.restore_on_exit ? 100 : std::max(want_percent_, 1);
-                if (cfg_.restore_on_exit && !watcher_for_.empty()) adb.StopWatcher(watcher_for_);
-                if (sent_percent_ != to && adb.SetBrightness(serial_, to)) Log("set the headset back to %d%%", to);
-            }
-        }
+
+        auto give_up = Clock::now() + std::chrono::seconds(4);
+        auto done = [&] { return worker_done_ && wear_done_ && camera_done_ && placeholder_done_; };
+        while (!done() && Clock::now() < give_up) Sleep(20);
+        bool all_done = done();
+        for (std::thread* t : {&worker_, &wear_thread_, &camera_thread_, &placeholder_thread_})
+            if (t->joinable()) all_done ? t->join() : t->detach();
+        if (!all_done) Log("some background work was still busy, left it to finish");
+        vdhook::Uninstall();
+        dialog_.Close();
         VR_CLEANUP_SERVER_DRIVER_CONTEXT();
     }
 
@@ -305,7 +320,7 @@ private:
         c.port = GetInt(key::port, kDefaultPort);
         if (c.port < 1 || c.port > 65535) c.port = kDefaultPort;
         c.auto_find = GetBool(key::auto_find, true);
-        c.reapply_seconds = std::max(5, GetInt(key::reapply_seconds, 15));
+        c.reapply_seconds = std::clamp(GetInt(key::reapply_seconds, 15), 5, 120);  // fan boost wants a sign of life within 3 minutes
         c.adb_path = GetStr(key::adb_path, "adb");
         c.enable = GetBool(key::enable, true);
         c.restore_on_exit = GetBool(key::restore_on_exit, true);
@@ -316,7 +331,8 @@ private:
         c.passthrough = GetBool(key::passthrough, false);
         c.passthrough_factor = std::clamp(GetInt(key::passthrough_factor, 1), 1, 4);
         c.passthrough_top_factor = std::clamp(GetInt(key::passthrough_top_factor, 2), 1, 4);
-        c.passthrough_lead_ms = std::clamp(GetInt(key::passthrough_lead_ms, 10), -200, 500);
+        c.passthrough_lead_ms = std::clamp(GetInt(key::passthrough_lead_ms, 18), 0, 30);
+        c.passthrough_size = std::clamp(GetInt(key::passthrough_size, 100), 50, 200);
         return c;
     }
 
@@ -591,6 +607,8 @@ private:
                 fan_for_ = serial;
                 Log("started the fan boost");
             }
+        } else if (cfg.fan_boost) {
+            adb.KeepFanBoost(serial);
         } else if (!cfg.fan_boost && !fan_for_.empty()) {
             adb.StopFanBoost(fan_for_);
             fan_for_.clear();
@@ -601,7 +619,9 @@ private:
 
     // checks a connected device, and sends the brightness if it works
     std::optional<Probe> TryUse(Adb& adb, const std::string& serial, const Config& cfg) {
+        auto t = Clock::now();
         Probe p = adb.Check(serial);
+        took_.check += Clock::now() - t;
         if (p == Probe::Unreachable || p == Probe::NotQuest) return std::nullopt;
         if (p == Probe::NoRoot || p == Probe::NoService) {
             SetStatus(p == Probe::NoRoot ? Status::NoRoot : Status::NotSupported);
@@ -609,7 +629,10 @@ private:
             supported_ = false;
             return p;
         }
-        if (!Send(adb, serial, Target(cfg), cfg)) return std::nullopt;
+        t = Clock::now();
+        bool sent = Send(adb, serial, Target(cfg), cfg);
+        took_.send += Clock::now() - t;
+        if (!sent) return std::nullopt;
         serial_ = serial;
         {
             std::lock_guard<std::mutex> lk(m_);
@@ -624,17 +647,26 @@ private:
     }
 
     std::optional<Probe> TryAddress(Adb& adb, const std::string& addr, const Config& cfg) {
-        for (const auto& d : adb.Devices()) {
+        auto t = Clock::now();
+        auto devices = adb.Devices();
+        took_.devices += Clock::now() - t;
+        auto connect = [&] {
+            auto t = Clock::now();
+            bool ok = adb.Connect(addr);
+            took_.connect += Clock::now() - t;
+            return ok;
+        };
+        for (const auto& d : devices) {
             if (d.serial != addr) continue;
             if (d.Ready()) {
                 if (auto p = TryUse(adb, addr, cfg)) return p;
-                if (adb.Connect(addr)) return TryUse(adb, addr, cfg);
+                if (connect()) return TryUse(adb, addr, cfg);
                 return std::nullopt;
             }
             adb.Disconnect(addr);  // offline or stuck, start fresh
             break;
         }
-        if (!adb.Connect(addr)) return std::nullopt;
+        if (!connect()) return std::nullopt;
         return TryUse(adb, addr, cfg);
     }
 
@@ -647,10 +679,27 @@ private:
     }
 
     void Poll(Adb& adb, Config& cfg) {
+        // how long the first connection takes, to spot slow starts
+        auto t0 = Clock::now();
+        auto secs = [](Clock::duration d) { return std::chrono::duration<double>(d).count(); };
+        bool first = serial_.empty();
+        struct Report {
+            std::function<void()> f;
+            ~Report() { f(); }
+        } report{[&] {
+            double total = secs(Clock::now() - t0);
+            if (first && !serial_.empty() && total > 3)
+                Log("connecting to the headset took %.1f s (adb %.1f, device list %.1f, connect %.1f, check %.1f, setup %.1f)",
+                    total, secs(adb_ready_at_ - t0), secs(took_.devices), secs(took_.connect), secs(took_.check),
+                    secs(took_.send));
+            took_ = {};
+        }};
         if (!EnsureAdb(adb, cfg)) {
             SetStatus(Status::NoAdb);
             return;
         }
+
+        adb_ready_at_ = Clock::now();
 
         // nothing to undo while it's off and we never changed it
         if (!cfg.enable && (sent_percent_ == 100 || sent_percent_ < 0) && !cfg.fan_boost && fan_for_.empty()) {
@@ -773,6 +822,7 @@ private:
             if (do_find) find_running_ = false;
             next_poll = Clock::now() + std::chrono::seconds(cfg_.reapply_seconds);
         }
+        worker_done_ = true;
     }
 
     // follows the face sensor on whichever headset the worker is using
@@ -798,6 +848,7 @@ private:
                 wear_seen_ = true;
             }, &wear_cancel_);
         }
+        wear_done_ = true;
     }
 
     // ---- camera passthrough ----
@@ -887,7 +938,7 @@ private:
         }
         if (!cal_from_headset_)
             for (int c = 0; c < QuestCamera::kCams; c++) cal[c] = DefaultCalibration(c);
-        camera_.Configure(cal, GetInt(key::passthrough_distance_cm, 150) / 100.0);
+        camera_.Configure(cal, GetInt(key::passthrough_distance_cm, 150) / 100.0, !GetBool(key::passthrough_rgbx, false));
         camera_configured_ = true;
     }
 
@@ -921,21 +972,43 @@ private:
     }
 
     // reads frames from the helper and hands them to steamvr, until it's no longer wanted
-    void ReceiveFrames(SOCKET s, int factor, int top_factor, int lead_ms) {
+    void ReceiveFrames(SOCKET s, int factor, int top_factor) {
         int factors[4];
         for (int c = 0; c < 4; c++) factors[c] = (c == 0 || c == 3) ? top_factor : factor;
         std::vector<uint8_t> cells[4];
-        bool have[4] = {};
+        bool have[4] = {}, fresh[4] = {};
         LARGE_INTEGER fq;
         QueryPerformanceFrequency(&fq);
         const int64_t freq = fq.QuadPart;
         int64_t offsets[150];
         int noff = 0, ioff = 0;
         uint32_t last32 = 0;
-        int64_t wraps = 0;
+        int64_t wraps = 0, set_stamp = 0;
         bool first = true;
         int frames = 0;
         static const char kMagic[] = "QC4FRAME";
+
+        // one picture per round of camera frames. the cameras take their pictures together, but
+        // they can arrive a few ms apart; mixing a new frame from one with an old one from another
+        // would make the view jump
+        auto push = [&] {
+            int lead_ms, size;
+            {
+                std::lock_guard<std::mutex> lk(m_);
+                lead_ms = cfg_.passthrough_lead_ms;
+                size = cfg_.passthrough_size;
+            }
+            int64_t best = offsets[0];
+            for (int i = 1; i < noff; i++) best = std::min(best, offsets[i]);
+            int64_t capture = set_stamp + best - (int64_t)lead_ms * freq / 1000;
+            const uint8_t* pics[4] = {cells[0].data(), cells[1].data(), cells[2].data(), cells[3].data()};
+            camera_.PushFrame(pics, factors, size / 100.0, capture);
+            LARGE_INTEGER now;
+            QueryPerformanceCounter(&now);
+            last_real_frame_ = now.QuadPart;
+            for (bool& f : fresh) f = false;
+            if (++frames == 1) Log("passthrough is running");
+        };
 
         while (!stop_ && passthrough_on_ && camera_.Wanted()) {
             char hdr[13];
@@ -948,15 +1021,6 @@ private:
             uint8_t mask = (uint8_t)hdr[8];
             uint32_t stamp32;
             memcpy(&stamp32, hdr + 9, 4);
-            for (int c = 0; c < 4; c++) {
-                if (!(mask & (1 << c))) continue;
-                int n = (QuestCamera::kRawW / factors[c]) * (QuestCamera::kRawH / factors[c]);
-                cells[c].resize((size_t)n);
-                if (!RecvAll(s, (char*)cells[c].data(), n)) return;
-                have[c] = true;
-            }
-            // a new picture goes out with each new frame from the lower pair, which do most of the work
-            if (!have[0] || !have[1] || !have[2] || !have[3] || !(mask & 6)) continue;
 
             // headset clock -> this pc's: the quickest recent delivery is closest to the real offset
             if (!first && stamp32 < last32 && last32 - stamp32 > 0x80000000u) wraps += 1LL << 32;
@@ -968,14 +1032,24 @@ private:
             offsets[ioff] = now.QuadPart - stamp_ticks;
             ioff = (ioff + 1) % 150;
             if (noff < 150) noff++;
-            int64_t best = offsets[0];
-            for (int i = 1; i < noff; i++) best = std::min(best, offsets[i]);
-            int64_t capture = stamp_ticks + best - (int64_t)lead_ms * freq / 1000;
 
-            const uint8_t* pics[4] = {cells[0].data(), cells[1].data(), cells[2].data(), cells[3].data()};
-            camera_.PushFrame(pics, factors, capture);
-            last_real_frame_ = now.QuadPart;
-            if (++frames == 1) Log("passthrough is running");
+            // a camera that's already new again means the last round is as complete as it gets
+            bool any_fresh = false, repeat = false;
+            for (int c = 0; c < 4; c++) {
+                any_fresh |= fresh[c];
+                repeat |= fresh[c] && (mask & (1 << c));
+            }
+            if (repeat && have[0] && have[1] && have[2] && have[3]) push();
+            if (!any_fresh || repeat) set_stamp = stamp_ticks;
+
+            for (int c = 0; c < 4; c++) {
+                if (!(mask & (1 << c))) continue;
+                int n = (QuestCamera::kRawW / factors[c]) * (QuestCamera::kRawH / factors[c]);
+                cells[c].resize((size_t)n);
+                if (!RecvAll(s, (char*)cells[c].data(), n)) return;
+                have[c] = fresh[c] = true;
+            }
+            if (fresh[0] && fresh[1] && fresh[2] && fresh[3]) push();
         }
     }
 
@@ -992,6 +1066,7 @@ private:
             if (now.QuadPart - last_real_frame_ < fq.QuadPart / 2) continue;
             camera_.PushPlaceholder(now.QuadPart);
         }
+        placeholder_done_ = true;
     }
 
     // runs the camera helper on the headset while steamvr wants the camera, and feeds frames to it
@@ -1058,6 +1133,8 @@ private:
                 }
                 running_on = serial;
                 running_factor = factors;
+                std::lock_guard<std::mutex> lk(m_);
+                camera_on_ = serial;
             }
 
             auto addr = SplitAddress(serial);
@@ -1073,18 +1150,14 @@ private:
                 running_on.clear();
                 continue;
             }
-            ReceiveFrames(s, cfg.passthrough_factor, cfg.passthrough_top_factor, cfg.passthrough_lead_ms);
+            ReceiveFrames(s, cfg.passthrough_factor, cfg.passthrough_top_factor);
             if (!stop_ && camera_.Wanted()) Log("lost the camera feed, reconnecting");
             closesocket(s);
             idle_since = Clock::now();
         }
 
-        if (!running_on.empty()) {
-            std::atomic<bool> no_cancel{false};
-            Adb a(&no_cancel);
-            if (a.Locate(adb_path)) a.StopCamera(running_on);
-        }
-        WSACleanup();
+        WSACleanup();  // the helper itself is stopped by Cleanup
+        camera_done_ = true;
     }
 
     static constexpr int kOffDelayMs = 1500;
@@ -1134,6 +1207,12 @@ private:
     std::atomic<bool> passthrough_on_{false};
     std::thread camera_thread_, placeholder_thread_;
     std::atomic<int64_t> last_real_frame_{0};  // qpc ticks
+    Clock::time_point adb_ready_at_{};  // worker thread
+    struct {
+        Clock::duration devices{}, connect{}, check{}, send{};
+    } took_;  // worker thread
+    std::atomic<bool> worker_done_{false}, wear_done_{false}, camera_done_{false}, placeholder_done_{false};
+    std::string camera_on_;  // where the camera helper is running, under m_
 };
 
 Provider g_provider;

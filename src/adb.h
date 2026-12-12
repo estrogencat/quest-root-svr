@@ -51,6 +51,8 @@ public:
     // runs the fan at full power, past its normal limit, until stopped or the headset restarts
     bool StartFanBoost(const std::string& serial);
     void StopFanBoost(const std::string& serial);
+    // tells the fan boost the add-on is still running; it stops by itself after 3 minutes without
+    void KeepFanBoost(const std::string& serial);
 
     // starts the camera helper (qcam) on the headset: it hands over the camera images once, then
     // serves the chosen cameras (bit per camera) on a tcp port over wifi

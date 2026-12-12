@@ -14,4 +14,7 @@ void WatchDeviceAdded();
 // what to give steamvr when it asks the headset for a camera (null for nothing)
 void SetCamera(void* camera_component);
 
+// puts both tables back, before this driver is unloaded
+void Uninstall();
+
 }  // namespace vdhook

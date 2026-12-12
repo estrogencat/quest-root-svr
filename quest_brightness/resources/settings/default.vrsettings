@@ -17,6 +17,7 @@
 		"display_off_when_removed": true,
 		"report_wear_to_steamvr": true,
 		"fan_boost": false,
-		"camera_passthrough": false
+		"camera_passthrough": false,
+		"passthrough_lead_ms": 18
 	}
 }

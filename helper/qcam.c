@@ -22,6 +22,7 @@
 #include <sys/ioctl.h>
 #include <linux/sockios.h>
 #include <sys/un.h>
+#include <poll.h>
 #include <time.h>
 #include <sys/wait.h>
 #include <errno.h>
@@ -47,6 +48,14 @@ static int writeall(int fd, const void* buf, size_t n) {
         p += w; n -= w;
     }
     return 0;
+}
+
+// waits for a viewer; gives up after a while with nobody, so a helper left behind (the pc went
+// away, steamvr was closed without stopping it) doesn't linger
+static int accept_viewer(int ls) {
+    struct pollfd p = {ls, POLLIN, 0};
+    if (poll(&p, 1, 120 * 1000) <= 0) return -1;
+    return accept(ls, 0, 0);
 }
 
 static long ptr(int req, pid_t pid, void* addr, void* data) { return ptrace(req, pid, addr, data); }
@@ -440,8 +449,8 @@ int main(int argc, char** argv) {
         in.sin_addr.s_addr = htonl(is_net ? INADDR_ANY : INADDR_LOOPBACK);
         if (bind(ls, (struct sockaddr*)&in, sizeof in) || listen(ls, 1)) { perror("tcp bind"); return 1; }
         fprintf(stderr, "QCAM_LISTENING port=%d\n", port);
-        out_fd = accept(ls, 0, 0);
-        if (out_fd < 0) { perror("accept client"); return 1; }
+        out_fd = accept_viewer(ls);
+        if (out_fd < 0) { fprintf(stderr, "nobody connected, stopping\n"); return 1; }
         listen_fd = ls;  // kept open so a viewer can reconnect without restarting us
         signal(SIGPIPE, SIG_IGN);
         setsockopt(out_fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
@@ -600,8 +609,8 @@ int main(int argc, char** argv) {
         client_gone:
             if (listen_fd < 0) return 0;
             close(out_fd);
-            out_fd = accept(listen_fd, 0, 0);
-            if (out_fd < 0) return 1;
+            out_fd = accept_viewer(listen_fd);
+            if (out_fd < 0) return 0;
             int one = 1;
             setsockopt(out_fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
             sent_ok = 0;

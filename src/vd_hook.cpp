@@ -24,6 +24,8 @@ constexpr int kDeviceAddedSlot = 0;  // IVRServerDriverHost::TrackedDeviceAdded
 
 std::mutex g_m;
 GetComponentFn g_original = nullptr;
+void** g_vd_vt = nullptr;    // virtual desktop's table we patched
+void** g_host_vt = nullptr;  // and steamvr's
 std::atomic<void*> g_camera{nullptr};
 std::set<std::string> g_seen;
 DeviceAddedFn g_added_original = nullptr;
@@ -126,6 +128,7 @@ bool Install() {
     DWORD old;
     if (!VirtualProtect(&vt[kGetComponentSlot], sizeof(void*), PAGE_READWRITE, &old)) return false;
     g_original = (GetComponentFn)fn;
+    g_vd_vt = vt;
     vt[kGetComponentSlot] = (void*)&Hooked;
     VirtualProtect(&vt[kGetComponentSlot], sizeof(void*), old, &old);
     Log("hooked virtual desktop's headset for passthrough");
@@ -149,8 +152,29 @@ void WatchDeviceAdded() {
     DWORD old;
     if (!VirtualProtect(&vt[kDeviceAddedSlot], sizeof(void*), PAGE_READWRITE, &old)) return;
     g_added_original = (DeviceAddedFn)vt[kDeviceAddedSlot];
+    g_host_vt = vt;
     vt[kDeviceAddedSlot] = (void*)&HookedDeviceAdded;
     VirtualProtect(&vt[kDeviceAddedSlot], sizeof(void*), old, &old);
+}
+
+static void Restore(void** slot, void* original) {
+    DWORD old;
+    if (*slot == original || !VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &old)) return;
+    *slot = original;
+    VirtualProtect(slot, sizeof(void*), old, &old);
+}
+
+void Uninstall() {
+    std::lock_guard<std::mutex> lk(g_m);
+    g_camera = nullptr;
+    // only if virtual desktop is still loaded; if it's gone, so is its table
+    if (g_vd_vt && g_original && GetModuleHandleW(kModule) && g_vd_vt[kGetComponentSlot] == (void*)&Hooked)
+        Restore(&g_vd_vt[kGetComponentSlot], (void*)g_original);
+    if (g_host_vt && g_added_original && g_host_vt[kDeviceAddedSlot] == (void*)&HookedDeviceAdded)
+        Restore(&g_host_vt[kDeviceAddedSlot], (void*)g_added_original);
+    g_vd_vt = g_host_vt = nullptr;
+    g_original = nullptr;
+    g_added_original = nullptr;
 }
 
 }  // namespace vdhook
