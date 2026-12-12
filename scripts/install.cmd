@@ -17,7 +17,7 @@ if not "%errorlevel%"=="0" (
     exit /b 1
 )
 echo.
-echo All done! Restart SteamVR, then open SteamVR Settings and look for Quest Headset Brightness.
+echo All done! Restart SteamVR, then open SteamVR Settings and look for Quest Root Tools.
 echo Don't move or delete this folder, or SteamVR won't be able to find the driver.
 pause
 exit /b 0
