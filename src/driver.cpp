@@ -15,6 +15,7 @@
 #include <openvr_driver.h>
 #include <shellapi.h>
 #include <objbase.h>
+#include <timeapi.h>
 
 #include <algorithm>
 #include <chrono>
@@ -24,6 +25,7 @@
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <utility>
 #include <optional>
 #include <string>
 #include <thread>
@@ -77,7 +79,7 @@ constexpr char temperature[] = "headset_temperature";  // filled in by the drive
 constexpr char passthrough[] = "camera_passthrough";
 constexpr char passthrough_factor[] = "passthrough_factor";      // hidden: 1 = full size, 2 = half
 constexpr char passthrough_top_factor[] = "passthrough_top_factor";  // hidden: same, for the upper cameras
-constexpr char passthrough_lead_ms[] = "passthrough_lead_ms";    // camera delay correction
+constexpr char passthrough_nr[] = "passthrough_noise_reduction";  // 0 (off) to 100
 constexpr char passthrough_size[] = "passthrough_size";          // hidden: percent
 constexpr char passthrough_distance_cm[] = "passthrough_distance_cm";  // hidden: how far away things are assumed to be
 constexpr char passthrough_rgbx[] = "passthrough_rgbx";  // hidden: older frame format, in case yuyv misbehaves
@@ -218,8 +220,8 @@ struct Config {
     bool passthrough = false;
     int passthrough_factor = 1;
     int passthrough_top_factor = 2;
-    int passthrough_lead_ms = 18;
     int passthrough_size = 100;
+    int passthrough_nr = 60;
 
     bool operator==(const Config& o) const {
         return ip == o.ip && port == o.port && auto_find == o.auto_find && reapply_seconds == o.reapply_seconds &&
@@ -230,7 +232,8 @@ struct Config {
                hand_controller == o.hand_controller && hand_models == o.hand_models &&
                passthrough == o.passthrough &&
                passthrough_factor == o.passthrough_factor && passthrough_top_factor == o.passthrough_top_factor &&
-               passthrough_lead_ms == o.passthrough_lead_ms && passthrough_size == o.passthrough_size;
+               passthrough_size == o.passthrough_size &&
+               passthrough_nr == o.passthrough_nr;
     }
     std::string Address() const { return ip.empty() ? "" : ip + ":" + std::to_string(port); }
 };
@@ -288,6 +291,7 @@ public:
         extras_thread_ = std::thread(&Provider::ExtrasLoop, this);
         camera_thread_ = std::thread(&Provider::CameraLoop, this);
         placeholder_thread_ = std::thread(&Provider::PlaceholderLoop, this);
+        view_thread_ = std::thread(&Provider::ViewLoop, this);
         return VRInitError_None;
     }
 
@@ -329,10 +333,10 @@ public:
         }
 
         auto give_up = Clock::now() + std::chrono::seconds(4);
-        auto done = [&] { return worker_done_ && wear_done_ && extras_done_ && camera_done_ && placeholder_done_; };
+        auto done = [&] { return worker_done_ && wear_done_ && extras_done_ && camera_done_ && placeholder_done_ && view_done_; };
         while (!done() && Clock::now() < give_up) Sleep(20);
         bool all_done = done();
-        for (std::thread* t : {&worker_, &wear_thread_, &extras_thread_, &camera_thread_, &placeholder_thread_})
+        for (std::thread* t : {&worker_, &wear_thread_, &extras_thread_, &camera_thread_, &placeholder_thread_, &view_thread_})
             if (t->joinable()) all_done ? t->join() : t->detach();
         if (!all_done) Log("some background work was still busy, left it to finish");
         vdhook::Uninstall();
@@ -393,8 +397,8 @@ private:
         c.passthrough = GetBool(key::passthrough, false);
         c.passthrough_factor = std::clamp(GetInt(key::passthrough_factor, 1), 1, 4);
         c.passthrough_top_factor = std::clamp(GetInt(key::passthrough_top_factor, 2), 1, 4);
-        c.passthrough_lead_ms = std::clamp(GetInt(key::passthrough_lead_ms, 18), 0, 30);
         c.passthrough_size = std::clamp(GetInt(key::passthrough_size, 100), 50, 200);
+        c.passthrough_nr = std::clamp(GetInt(key::passthrough_nr, 60), 0, 100);
         return c;
     }
 
@@ -686,6 +690,13 @@ private:
         if (!ok) return false;
         if (pct != sent_percent_) Log("set brightness to %d%%", pct);
         sent_percent_ = pct;
+
+        // the headset restarted (or something stopped them), so start them again
+        if (watcher_for_ == serial && !adb.WatcherAlive()) {
+            Log("the refresh rate watcher stopped on the headset, starting it again");
+            watcher_for_.clear();
+        }
+        if (fan_for_ == serial && !adb.FanAlive()) fan_for_.clear();
 
         if (enable && watcher_for_ != serial) {
             if (adb.StartWatcher(serial)) {
@@ -1111,6 +1122,9 @@ private:
             SetStatus(cfg.enable ? Status::Active : Status::Off);
             return;
         }
+        // lost it: its scripts may be gone by the time it's back
+        watcher_for_.clear();
+        fan_for_.clear();
 
         std::string target = cfg.Address();
         if (!target.empty() && TryAddress(adb, target, cfg)) return;
@@ -1373,6 +1387,65 @@ private:
         return s;
     }
 
+    // the headset's position at a moment in the last second, by this pc's clock (steamvr keeps a
+    // short history)
+    static bool HeadAt(double when, double head[3][4]) {
+        LARGE_INTEGER now, fq;
+        QueryPerformanceFrequency(&fq);
+        QueryPerformanceCounter(&now);
+        TrackedDevicePose_t pose{};
+        VRServerDriverHost()->GetRawTrackedDevicePoses((float)(when - (double)now.QuadPart / (double)fq.QuadPart), &pose, 1);
+        for (int r = 0; r < 3; r++)
+            for (int c = 0; c < 4; c++) head[r][c] = pose.mDeviceToAbsoluteTracking.m[r][c];
+        return pose.bPoseIsValid;
+    }
+
+    // the cameras give 25 pictures a second, each a bit old by the time it gets here. this redraws
+    // the newest for where the head is now: as soon as it's there, and again halfway to the next one
+    void ViewLoop() {
+        LARGE_INTEGER fq, now;
+        QueryPerformanceFrequency(&fq);
+        const int64_t freq = fq.QuadPart;
+        timeBeginPeriod(1);
+        int64_t next = 0;
+        while (!stop_) {
+            QueryPerformanceCounter(&now);
+            if (!passthrough_on_ || !camera_.Ready() || !camera_.Wanted() || now.QuadPart - last_real_frame_ > freq / 2) {
+                Sleep(20);
+                continue;
+            }
+            bool fresh;
+            {
+                std::unique_lock<std::mutex> lk(view_m_);
+                if (now.QuadPart < next)
+                    view_cv_.wait_for(lk, std::chrono::milliseconds(std::max<int64_t>(1, (next - now.QuadPart) * 1000 / freq)),
+                                      [&] { return new_picture_; });
+                fresh = std::exchange(new_picture_, false);
+            }
+            QueryPerformanceCounter(&now);
+            if (!fresh && now.QuadPart < next) continue;
+            // the second time, leave some slack for a picture that's a bit late
+            next = now.QuadPart + freq * (fresh ? 20 : 27) / 1000;
+            double zoom;
+            {
+                std::lock_guard<std::mutex> lk(m_);
+                zoom = cfg_.passthrough_size / 100.0;
+            }
+            // a hair ago, so the position is known rather than guessed
+            int64_t at = now.QuadPart - freq * 3 / 1000;
+            double head[3][4];
+            if (HeadAt((double)at / (double)freq, head)) camera_.PushView(head, zoom, at);
+        }
+        timeEndPeriod(1);
+        view_done_ = true;
+    }
+
+    static bool ParseAll(const std::string& json, CameraCal cal[QuestCamera::kCams]) {
+        for (int c = 0; c < QuestCamera::kCams; c++)
+            if (!ParseCalibration(json, c, &cal[c])) return false;
+        return true;
+    }
+
     // reads frames from the helper and hands them to steamvr, until it's no longer wanted
     void ReceiveFrames(SOCKET s, int factor, int top_factor) {
         int factors[4];
@@ -1394,20 +1467,24 @@ private:
         // they can arrive a few ms apart; mixing a new frame from one with an old one from another
         // would make the view jump
         auto push = [&] {
-            int lead_ms, size;
+            int size, nr;
             {
                 std::lock_guard<std::mutex> lk(m_);
-                lead_ms = cfg_.passthrough_lead_ms;
                 size = cfg_.passthrough_size;
+                nr = cfg_.passthrough_nr;
             }
             int64_t best = offsets[0];
             for (int i = 1; i < noff; i++) best = std::min(best, offsets[i]);
-            int64_t capture = set_stamp + best - (int64_t)lead_ms * freq / 1000;
             const uint8_t* pics[4] = {cells[0].data(), cells[1].data(), cells[2].data(), cells[3].data()};
-            camera_.PushFrame(pics, factors, size / 100.0, capture);
+            camera_.PushFrame(pics, factors, size / 100.0, set_stamp + best, &Provider::HeadAt, nr);
             LARGE_INTEGER now;
             QueryPerformanceCounter(&now);
             last_real_frame_ = now.QuadPart;
+            {
+                std::lock_guard<std::mutex> lk(view_m_);
+                new_picture_ = true;
+            }
+            view_cv_.notify_one();
             for (bool& f : fresh) f = false;
             if (++frames == 1) Log("passthrough is running");
         };
@@ -1505,21 +1582,30 @@ private:
 
             if (!cal_read) {
                 cal_read = true;
-                std::string json = adb.ReadRootFile(serial, "/persist/calibration/camera_calibration.json");
-                std::string s;
-                bool ok = true;
-                for (int c = 0; c < QuestCamera::kCams && ok; c++) {
-                    CameraCal cal;
-                    ok = ParseCalibration(json, c, &cal);
-                    s += (c ? ";" : "") + CalToString(cal);
+                // the headset keeps refining its calibration as it's used (parts shift a little over
+                // the years), so that beats the factory's. sanity check it against that, though
+                CameraCal factory[QuestCamera::kCams], cal[QuestCamera::kCams];
+                bool ok = ParseAll(adb.ReadRootFile(serial, "/persist/calibration/camera_calibration.json"), factory);
+                bool newer = ParseAll(adb.ReadRootFile(serial, "$(ls -t /persist/calibration/online/* | head -n 1)"), cal);
+                for (int c = 0; c < QuestCamera::kCams && ok && newer; c++) {
+                    double same = 0, moved = 0;
+                    for (int r = 0; r < 3; r++) {
+                        for (int k = 0; k < 3; k++) same += cal[c].rot[r][k] * factory[c].rot[r][k];
+                        moved = std::max(moved, std::fabs(cal[c].pos[r] - factory[c].pos[r]));
+                    }
+                    newer = same > 1 + 2 * std::cos(0.06) && moved < 0.01 && std::fabs(cal[c].f / factory[c].f - 1) < 0.05;
                 }
                 if (ok) {
-                    if (s != GetStr(key::calibration)) {
-                        VRSettings()->SetString(kSection, key::calibration, s.c_str());
-                        Log("read the headset's camera calibration; it'll be used from the next time steamvr starts");
+                    if (!newer) std::copy(factory, factory + QuestCamera::kCams, cal);
+                    std::string all;
+                    for (int c = 0; c < QuestCamera::kCams; c++) all += (c ? ";" : "") + CalToString(cal[c]);
+                    if (all != GetStr(key::calibration)) {
+                        VRSettings()->SetString(kSection, key::calibration, all.c_str());
+                        camera_.Recalibrate(cal);
                     }
+                    Log("using the headset's %s camera calibration", newer ? "own up to date" : "factory");
                 } else {
-                    Log("couldn't read the headset's camera calibration, so typical values are used");
+                    Log("couldn't read the headset's camera calibration, so %s values are used", cal_from_headset_ ? "last time's" : "typical");
                 }
             }
 
@@ -1611,8 +1697,11 @@ private:
     bool camera_failed_ = false;           // main thread
     bool camera_configured_ = false, cal_from_headset_ = false;
     std::atomic<bool> passthrough_on_{false};
-    std::thread camera_thread_, placeholder_thread_, extras_thread_;
+    std::thread camera_thread_, placeholder_thread_, view_thread_, extras_thread_;
     std::atomic<int64_t> last_real_frame_{0};  // qpc ticks
+    std::mutex view_m_;
+    std::condition_variable view_cv_;
+    bool new_picture_ = false;  // one that hasn't been drawn yet
     Clock::time_point adb_ready_at_{};  // worker thread
     HeatLevel heat_level_ = HeatLevel::Unknown;  // under m_
     int heat_cpu_ = 0;                           // under m_
@@ -1640,7 +1729,7 @@ private:
     struct {
         Clock::duration devices{}, connect{}, check{}, send{};
     } took_;  // worker thread
-    std::atomic<bool> worker_done_{false}, wear_done_{false}, camera_done_{false}, placeholder_done_{false};
+    std::atomic<bool> worker_done_{false}, wear_done_{false}, camera_done_{false}, placeholder_done_{false}, view_done_{false};
     std::string camera_on_;  // where the camera helper is running, under m_
 };
 

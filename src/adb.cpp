@@ -66,6 +66,30 @@ ProcResult Adb::Run(const std::string& args, DWORD timeout_ms) {
     return RunHidden(path_, Widen(args), timeout_ms, cancel_);
 }
 
+// asking for root each time makes magisk start a whole android process to log it, so this asks once
+// and keeps that shell open
+ProcResult Adb::RunRoot(const std::string& serial, const std::string& cmd, DWORD timeout_ms) {
+    if (path_.empty()) return {};
+    if (root_for_ != serial) root_.Close();
+    const bool was_open = root_.IsOpen();
+    for (int i = 0; i < 2; i++) {
+        if (!root_.IsOpen()) {
+            root_for_ = serial;
+            if (!root_.Open(path_, Widen("-s " + serial + " shell su"))) return {};
+            // without root it would quietly be a normal shell, or none at all
+            ProcResult id = root_.Run("id -u", 8000, cancel_);
+            if (id.timed_out || id.out.substr(0, 1) != "0" || id.out.find_first_of("123456789") != std::string::npos) {
+                root_.Close();
+                return id;
+            }
+        }
+        ProcResult r = root_.Run(cmd, timeout_ms, cancel_);
+        // the headset slept or restarted since the last one: try once more from scratch
+        if (root_.IsOpen() || !was_open || (cancel_ && *cancel_)) return r;
+    }
+    return {};
+}
+
 std::vector<AdbDevice> Adb::Devices() {
     std::vector<AdbDevice> list;
     ProcResult r = Run("devices");
@@ -122,15 +146,25 @@ Probe Adb::Check(const std::string& serial) {
 static const char kScreenOffMarker[] = "/data/local/tmp/quest_screen_off";
 
 static std::string MarkerCmd(int to, int restore_to) {
-    if (to > 0) return std::string("; rm -f ") + kScreenOffMarker;
-    return "; echo " + std::to_string(std::clamp(restore_to, 1, 100)) + " > " + kScreenOffMarker;
+    // also reports which of the add-on's scripts are still running
+    const char* alive =
+        "; grep -q quest_brightness /proc/$(cat /data/local/tmp/quest_brightness.pid)/cmdline 2>/dev/null && echo WATCH_ALIVE"
+        "; grep -q quest_fan /proc/$(cat /data/local/tmp/quest_fan.pid)/cmdline 2>/dev/null && echo FAN_ALIVE";
+    if (to > 0) return std::string("; rm -f ") + kScreenOffMarker + alive;
+    return "; echo " + std::to_string(std::clamp(restore_to, 1, 100)) + " > " + kScreenOffMarker + alive;
+}
+
+void Adb::NoteAlive(const std::string& out) {
+    watcher_alive_ = out.find("WATCH_ALIVE") != std::string::npos;
+    fan_alive_ = out.find("FAN_ALIVE") != std::string::npos;
 }
 
 bool Adb::SetBrightness(const std::string& serial, int percent, int restore_to) {
     // display.qservice call 48 is SetDisplayBrightnessScale(display, percent)
-    ProcResult r = Run("-s " + serial + " shell \"su -c 'vndservice call display.qservice 48 i32 0 i32 " +
-                           std::to_string(percent) + MarkerCmd(percent, restore_to) + "'\"",
+    ProcResult r = RunRoot(serial, "vndservice call display.qservice 48 i32 0 i32 " +
+                           std::to_string(percent) + MarkerCmd(percent, restore_to),
                        8000);
+    NoteAlive(r.out);
     return r.out.find("Result: Parcel") != std::string::npos;
 }
 
@@ -151,11 +185,12 @@ bool Adb::FadeBrightness(const std::string& serial, int from, int to, int restor
     }
     if (steps.empty()) return SetBrightness(serial, to, restore_to);
 
-    ProcResult r = Run("-s " + serial + " shell \"su -c 'for p in" + steps +
+    ProcResult r = RunRoot(serial, "for p in" + steps +
                            "; do vndservice call display.qservice 48 i32 0 i32 $p >/dev/null; sleep 0.025; done; "
                            "vndservice call display.qservice 48 i32 0 i32 " +
-                           std::to_string(to) + MarkerCmd(to, restore_to) + "'\"",
+                           std::to_string(to) + MarkerCmd(to, restore_to),
                        10000);
+    NoteAlive(r.out);
     return r.out.find("Result: Parcel") != std::string::npos;
 }
 
@@ -289,7 +324,7 @@ bool Adb::RunScript(const std::string& serial, const char* script, const std::st
 }
 
 void Adb::KillScript(const std::string& serial, const std::string& pidfile) {
-    Run("-s " + serial + " shell \"su -c 'kill $(cat " + pidfile + ") 2>/dev/null; rm -f " + pidfile + "'\"", 8000);
+    RunRoot(serial, "kill $(cat " + pidfile + ") 2>/dev/null; rm -f " + pidfile, 8000);
 }
 
 // replaces any copy left running from before, so an updated script takes over
@@ -369,8 +404,7 @@ Heat Adb::ReadHeat(const std::string& serial) {
 }
 
 bool Adb::GetNightDisplay(const std::string& serial, bool* on, int* kelvin) {
-    ProcResult r = Run("-s " + serial +
-                           " shell \"su -c 'oculuspreferences --getc night_shift_activated night_shift_color_temperature'\"",
+    ProcResult r = RunRoot(serial, "oculuspreferences --getc night_shift_activated night_shift_color_temperature",
                        8000);
     if (!r.ran || r.timed_out) return false;
     // [night_shift_activated : true] retrieved (user 0) successfully
@@ -383,14 +417,14 @@ bool Adb::GetNightDisplay(const std::string& serial, bool* on, int* kelvin) {
 
 bool Adb::SetNightDisplay(const std::string& serial, bool on, int kelvin) {
     // the compositor picks up each change straight away
-    ProcResult r = Run("-s " + serial + " shell \"su -c 'oculuspreferences --setc night_shift_color_temperature " +
-                           std::to_string(kelvin) + " night_shift_activated " + (on ? "true" : "false") + "'\"",
+    ProcResult r = RunRoot(serial, "oculuspreferences --setc night_shift_color_temperature " +
+                           std::to_string(kelvin) + " night_shift_activated " + (on ? "true" : "false"),
                        8000);
     return r.ran && !r.timed_out && r.out.find("successfully") != std::string::npos;
 }
 
 void Adb::KeepFanBoost(const std::string& serial, int percent) {
-    Run("-s " + serial + " shell \"su -c 'echo " + std::to_string(FanPwm(percent)) + " > /data/local/tmp/quest_fan.level'\"",
+    RunRoot(serial, "echo " + std::to_string(FanPwm(percent)) + " > /data/local/tmp/quest_fan.level",
         5000);
 }
 void Adb::StopFanBoost(const std::string& serial) { KillScript(serial, "/data/local/tmp/quest_fan.pid"); }
@@ -441,11 +475,11 @@ bool Adb::StartCamera(const std::string& serial, const std::wstring& local_binar
 }
 
 void Adb::StopCamera(const std::string& serial) {
-    Run("-s " + serial + " shell \"su -c '" + std::string(kKillCamera) + "'\"", 8000);
+    RunRoot(serial, std::string(kKillCamera), 8000);
 }
 
 std::string Adb::ReadRootFile(const std::string& serial, const std::string& path) {
-    ProcResult r = Run("-s " + serial + " shell \"su -c 'cat " + path + "'\"", 8000);
+    ProcResult r = RunRoot(serial, "cat " + path, 8000);
     return r.ran && !r.timed_out && r.exit_code == 0 ? r.out : "";
 }
 

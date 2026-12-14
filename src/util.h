@@ -29,5 +29,20 @@ ProcResult RunHidden(const std::wstring& exe, const std::wstring& args, DWORD ti
                      const std::atomic<bool>* cancel,
                      const std::function<void(const char*, size_t)>& on_output = nullptr);
 
+// a hidden program that stays open, so commands can be typed into it
+class HiddenShell {
+public:
+    ~HiddenShell() { Close(); }
+    bool Open(const std::wstring& exe, const std::wstring& args);
+    void Close();
+    bool IsOpen() const { return proc_ != nullptr; }
+    // runs one command in it. if it doesn't finish, the shell is closed
+    ProcResult Run(const std::string& cmd, DWORD timeout_ms, const std::atomic<bool>* cancel);
+
+private:
+    HANDLE proc_ = nullptr, in_ = nullptr, out_ = nullptr;
+    int count_ = 0;
+};
+
 void Log(const char* fmt, ...);
 

@@ -45,8 +45,10 @@ cameras (about 25 fps) and your Wi-Fi.
 Each buffer is a 640x480 8-bit grayscale frame. The service keeps 10 buffers per camera, in camera
 order, and each camera alternates a normal picture of the room with a near-black one used to track
 the controllers. Which buffers get which changes from boot to boot (and sometimes while it runs),
-so `qcam` sorts each camera's buffers by brightness as frames come in. When a camera is covered,
-both kinds look the same, so it keeps the last sort until it can tell them apart again.
+so `qcam` sorts each camera's buffers by brightness as frames come in. In a dim room both kinds sit
+near the sensor's black level and can be only a few levels apart, so it uses each buffer's smoothed
+average over the whole frame, and leaves out buffers the camera has stopped using. When a camera is
+covered, both kinds look the same, so it keeps the last sort until it can tell them apart again.
 
 Camera numbers match the `Id`s in the headset's factory calibration,
 `/persist/calibration/camera_calibration.json`: 1 and 2 are the lower pair looking forward and

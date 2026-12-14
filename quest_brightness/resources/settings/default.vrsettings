@@ -27,6 +27,6 @@
 		"headset_heat": 0,
 		"headset_temperature": 20,
 		"camera_passthrough": false,
-		"passthrough_lead_ms": 18
+		"passthrough_noise_reduction": 60
 	}
 }

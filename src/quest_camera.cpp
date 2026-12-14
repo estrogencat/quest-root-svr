@@ -82,6 +82,8 @@ CameraCal DefaultCalibration(int id) {
 
 namespace {
 
+const double kMaxAngle = kLensMaxAngle, kFadeAngle = 10 * 3.14159265358979 / 180;
+
 // where a point (device frame, meters) lands in a camera's 640x480 image, and how much to trust
 // it there: fades out near the image edges and at steep angles, so cameras blend softly
 bool Project(const CameraCal& c, const double P[3], double* u, double* v, double* trust) {
@@ -92,21 +94,8 @@ bool Project(const CameraCal& c, const double P[3], double* u, double* v, double
         y += c.rot[r][1] * d[r];
         z += c.rot[r][2] * d[r];
     }
-    double r = std::sqrt(x * x + y * y);
-    double th = std::atan2(r, z);
-    const double kMaxAngle = 80 * 3.14159265358979 / 180, kFadeAngle = 10 * 3.14159265358979 / 180;
-    if (th >= kMaxAngle) return false;
-    double th2 = th * th, poly = 1, pw = th2;
-    for (int i = 0; i < 6; i++) {
-        poly += c.k[i] * pw;
-        pw *= th2;
-    }
-    double s = r > 1e-9 ? th * poly / r : 1;
-    double xr = x * s, yr = y * s, rd2 = xr * xr + yr * yr;
-    double xd = xr + (2 * xr * xr + rd2) * c.p[0] + 2 * xr * yr * c.p[1];
-    double yd = yr + 2 * xr * yr * c.p[0] + (2 * yr * yr + rd2) * c.p[1];
-    *u = c.f * xd + c.cx;
-    *v = c.f * yd + c.cy;
+    double th;
+    if (!Lens(c, x, y, z, u, v, &th)) return false;
     double edge = std::min(std::min(*u, QuestCamera::kRawW - 1 - *u), std::min(*v, QuestCamera::kRawH - 1 - *v));
     if (edge <= 0) return false;
     auto smooth = [](double t) {
@@ -136,6 +125,78 @@ void QuestCamera::Configure(const CameraCal cams[kCams], double distance_m, bool
     distance_ = std::clamp(distance_m, 0.3, 10.0);
     for (int c = 0; c < kCams; c++)
         for (int v = 0; v < 256; v++) tone_[c][v] = (uint8_t)v;
+}
+
+void QuestCamera::Recalibrate(const CameraCal cams[kCams]) {
+    std::unique_lock<std::shared_mutex> nr_lk(nr_m_);
+    std::lock_guard<std::mutex> lk(push_m_);
+    for (int c = 0; c < kCams; c++) cal_[c] = cams[c];
+    lut_zoom_ = 0;
+}
+
+static void NrLog(const char* msg) { Log("%s", msg); }
+
+// (re)loads passthrough_nr.dll when it's new or has changed. it's run from a copy, so the file
+// itself stays free to be replaced
+void QuestCamera::LoadNr() {
+    HMODULE self = nullptr;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                       (LPCWSTR)&NrLog, &self);
+    wchar_t buf[MAX_PATH];
+    GetModuleFileNameW(self, buf, MAX_PATH);
+    std::wstring path = buf;
+    path = path.substr(0, path.find_last_of(L'\\')) + L"\\passthrough_nr.dll";
+    WIN32_FILE_ATTRIBUTE_DATA fa;
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fa)) return;
+    uint64_t when = ((uint64_t)fa.ftLastWriteTime.dwHighDateTime << 32) | fa.ftLastWriteTime.dwLowDateTime;
+    if (when == nr_time_) return;
+
+    wchar_t tmp[MAX_PATH];
+    GetTempPathW(MAX_PATH, tmp);
+    std::wstring copy = std::wstring(tmp) + L"quest_nr_" + std::to_wstring(fa.ftLastWriteTime.dwLowDateTime) + L".dll";
+    if (!CopyFileW(path.c_str(), copy.c_str(), FALSE)) return;  // still being written; try again later
+    nr_time_ = when;
+    HMODULE mod = LoadLibraryW(copy.c_str());
+    if (!mod) return;
+    auto api = (NrApiFn)GetProcAddress(mod, "nr_api");
+    auto create = (NrCreateFn)GetProcAddress(mod, "nr_create");
+    auto process = (NrProcessFn)GetProcAddress(mod, "nr_process");
+    auto render = (NrRenderFn)GetProcAddress(mod, "nr_render");
+    auto destroy = (NrDestroyFn)GetProcAddress(mod, "nr_destroy");
+    if (!api || api() != kNrApi || !create || !process || !render || !destroy) {
+        Log("passthrough_nr.dll doesn't match this version of the add-on");
+        FreeLibrary(mod);
+        DeleteFileW(copy.c_str());
+        return;
+    }
+    std::unique_lock<std::shared_mutex> lk(nr_m_);
+    if (nr_) nr_destroy_(nr_);
+    if (nr_mod_) FreeLibrary((HMODULE)nr_mod_);
+    if (!nr_copy_.empty()) DeleteFileW(nr_copy_.c_str());
+    nr_mod_ = mod;
+    nr_copy_ = copy;
+    nr_process_ = process;
+    nr_render_ = render;
+    nr_destroy_ = destroy;
+    nr_ = create(NrLog);
+}
+
+void QuestCamera::Denoise(const uint8_t* const cams[kCams], const int factor[kCams], double taken,
+                          bool (*head_at)(double when, double head[3][4]), int nr) {
+    if (nr_check_++ % 25 == 0) LoadNr();  // about once a second
+    std::shared_lock<std::shared_mutex> lk(nr_m_);
+    NrFrame fr{};
+    fr.count = kCams;
+    fr.taken = taken;
+    fr.head_at = head_at;
+    fr.strength = nr;
+    for (int c = 0; c < kCams; c++) {
+        const size_t n = (size_t)(kRawW / factor[c]) * (kRawH / factor[c]);
+        clean_[c].resize(n);
+        fr.cams[c] = {cams[c], clean_[c].data(), factor[c], cal_[c]};
+        if (!nr_) memcpy(clean_[c].data(), cams[c], n);
+    }
+    if (nr_) nr_process_(nr_, &fr);
 }
 
 bool QuestCamera::Setup(PropertyContainerHandle_t h) {
@@ -241,7 +302,6 @@ void QuestCamera::BuildLut(const int factor[kCams], double zoom) {
     overlaps_.clear();
     for (int c = 0; c < kCams; c++) {
         lut_factor_[c] = factor[c];
-        raw_w_[c] = kRawW / factor[c];
     }
     for (int e = 0; e < 2; e++) {
         const double side = e ? 1 : -1;
@@ -345,21 +405,47 @@ uint8_t* QuestCamera::Acquire(PropertyContainerHandle_t* block) {
     return buf;
 }
 
-void QuestCamera::PushFrame(const uint8_t* const cams[kCams], const int factor[kCams], double zoom, int64_t capture_ticks) {
+void QuestCamera::PushFrame(const uint8_t* const cams[kCams], const int factor[kCams], double zoom, int64_t stamp_ticks,
+                            bool (*head_at)(double when, double head[3][4]), int nr) {
     if (!queue_ || !Wanted()) return;
-    std::lock_guard<std::mutex> lk(push_m_);
-    if (memcmp(factor, lut_factor_, sizeof lut_factor_) != 0 || zoom != lut_zoom_) {
-        bool first = lut_zoom_ == 0;
-        BuildLut(factor, zoom);
-        if (first) Log("passthrough: built the view from all four cameras");
+    for (int c = 0; c < kCams; c++) raw_w_[c] = kRawW / factor[c];
+    Denoise(cams, factor, (double)stamp_ticks / (double)freq_, head_at, nr);
+    if (nr_) {
+        view_ready_ = true;
+        return;
     }
-    if (frames_++ % 5 == 0) UpdateGains(cams);
+    // no distances to work with: draw it as if everything's equally far away
+    view_ready_ = false;
+    std::lock_guard<std::mutex> lk(push_m_);
+    if (memcmp(factor, lut_factor_, sizeof lut_factor_) != 0 || zoom != lut_zoom_) BuildLut(factor, zoom);
+    const uint8_t* clean[kCams] = {clean_[0].data(), clean_[1].data(), clean_[2].data(), clean_[3].data()};
+    if (frames_++ % 5 == 0) UpdateGains(clean);
 
     PropertyContainerHandle_t block;
     uint8_t* out = Acquire(&block);
     if (!out) return;
-    Render(cams, out);
-    Submit(block, capture_ticks);
+    Render(clean, out);
+    Submit(block, stamp_ticks - freq_ * 33 / 1000);  // about when they were taken
+}
+
+void QuestCamera::PushView(const double head[3][4], double zoom, int64_t ticks) {
+    if (!queue_ || !Wanted() || !view_ready_) return;
+    std::shared_lock<std::shared_mutex> nr_lk(nr_m_);
+    if (!nr_) return;
+    std::lock_guard<std::mutex> lk(push_m_);
+    NrView v{};
+    memcpy(v.head, head, sizeof v.head);
+    v.ipd = ipd_;
+    v.focal = Focal() * zoom;
+    v.eye_w = kEyeW;
+    v.eye_h = kEyeH;
+    v.yuyv = yuyv_;
+    PropertyContainerHandle_t block;
+    v.out = Acquire(&block);
+    if (!v.out) return;
+    // a swapped dll has nothing until its first pictures. the block has to go back either way
+    if (!nr_render_(nr_, &v)) memset(v.out, yuyv_ ? 0x80 : 0x40, FrameBytes());
+    Submit(block, ticks);
 }
 
 void QuestCamera::Render(const uint8_t* const cams[kCams], uint8_t* out) const {

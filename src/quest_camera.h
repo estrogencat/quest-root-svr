@@ -7,22 +7,16 @@
 
 #include <openvr_driver.h>
 
+#include "fisheye.h"
+#include "nr/nr_api.h"
+
 #include <atomic>
 #include <cstdint>
 #include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <utility>
 #include <vector>
-
-// one camera from the headset's factory calibration (/persist/calibration/camera_calibration.json).
-// meta's device frame: x right, y up, z back. camera frame: x right, y down, z forward (opencv).
-struct CameraCal {
-    double rot[3][3];  // device from camera
-    double pos[3];     // meters
-    double f, cx, cy;  // pixels, 640x480 image
-    double k[6];       // fisheye62 radial terms
-    double p[2];       // and its two tangential ones
-};
 
 // pulls one camera ("Id") out of the calibration file
 bool ParseCalibration(const std::string& json, int id, CameraCal* out);
@@ -33,20 +27,31 @@ class QuestCamera : public vr::IVRCameraComponent {
 public:
     static constexpr int kCams = 4;
     static constexpr int kRawW = 640, kRawH = 480;  // what the sensors give
-    static constexpr int kEyeW = 960, kEyeH = 960;  // each eye's picture, the same as the index's camera
-    static constexpr double kEyeFovDeg = 110;       // across each eye's picture
+    // each eye's picture. it has to be the index camera's size: steamvr smears yuyv frames of any
+    // other. it's wider than the headset's view (about 95 degrees), so turning doesn't show its edge
+    static constexpr int kEyeW = 960, kEyeH = 960;
+    static constexpr double kEyeFovDeg = 114;
 
     // the lens side, so steamvr can ask about the camera as soon as the headset is added.
     // yuyv sends frames the way the index's camera does (2 bytes a pixel), instead of rgbx.
     void Configure(const CameraCal cams[kCams], double distance_m, bool yuyv);
+    // swaps in a better calibration, also while running
+    void Recalibrate(const CameraCal cams[kCams]);
     // sets the headset's camera properties and makes the frame queue. call once, after Configure.
     bool Setup(vr::PropertyContainerHandle_t hmd);
     bool Ready() const { return queue_ != 0; }
 
     // new pictures from the headset (one per camera, raw orientation). camera i is
     // kRawW/factor[i] x kRawH/factor[i]. zoom scales the view (1 = as calibrated).
-    // capture_ticks is when they were taken (QueryPerformanceCounter).
-    void PushFrame(const uint8_t* const cams[kCams], const int factor[kCams], double zoom, int64_t capture_ticks);
+    // stamp_ticks is when they showed up on the headset (QueryPerformanceCounter); passthrough_nr.dll
+    // works out how long before that they were taken. head_at gives the headset's position at a
+    // moment in the last second. nr is the noise reduction's strength, 0 (off) to 100.
+    // with the dll this only gets the pictures ready, and PushView draws them.
+    void PushFrame(const uint8_t* const cams[kCams], const int factor[kCams], double zoom, int64_t stamp_ticks,
+                   bool (*head_at)(double when, double head[3][4]), int nr);
+    // draws the newest pictures as seen from where the head is at `ticks`, and hands that to
+    // steamvr. called more often than new pictures come, so the view keeps up with the head
+    void PushView(const double head[3][4], double zoom, int64_t ticks);
     // plain gray, while the real pictures are on their way
     void PushPlaceholder(int64_t ticks);
     // steamvr is closing: stop handing over frames
@@ -92,6 +97,9 @@ private:
     };
     void BuildLut(const int factor[kCams], double zoom);
     void UpdateGains(const uint8_t* const cams[kCams]);
+    void Denoise(const uint8_t* const cams[kCams], const int factor[kCams], double taken,
+                 bool (*head_at)(double when, double head[3][4]), int nr);
+    void LoadNr();
     void Render(const uint8_t* const cams[kCams], uint8_t* out) const;  // both eyes, side by side
     vr::ECameraVideoStreamFormat Format() const { return yuyv_ ? vr::CVS_FORMAT_YUYV16 : vr::CVS_FORMAT_RGBX32; }
     int Bpp() const { return yuyv_ ? 2 : 4; }
@@ -109,7 +117,9 @@ private:
     std::atomic<vr::ICameraVideoSinkCallback*> sink_{nullptr};
     int64_t freq_ = 1, start_ticks_ = 0, last_capture_ = 0;
     uint64_t seq_ = 0;
-    std::mutex push_m_;
+    std::mutex push_m_;        // one frame at a time into the queue
+    std::shared_mutex nr_m_;   // held alone while passthrough_nr.dll is swapped
+    std::atomic<bool> view_ready_{false};
     int lut_factor_[kCams]{};
     double lut_zoom_ = 0;
     int raw_w_[kCams]{};
@@ -118,6 +128,18 @@ private:
     double gain_[kCams] = {1, 1, 1, 1};
     uint8_t tone_[kCams][256]{};
     int frames_ = 0;
+
+    // noise reduction, from passthrough_nr.dll next to the driver. a newer file is picked up
+    // while running, so it can be updated without restarting steamvr
+    std::vector<uint8_t> clean_[kCams];
+    void* nr_mod_ = nullptr;  // HMODULE
+    void* nr_ = nullptr;
+    NrProcessFn nr_process_ = nullptr;
+    NrRenderFn nr_render_ = nullptr;
+    NrDestroyFn nr_destroy_ = nullptr;
+    uint64_t nr_time_ = 0;  // the file's last write time
+    std::wstring nr_copy_;
+    int nr_check_ = 0;
     bool yuyv_ = true;
     std::atomic<bool> closing_{false};
 };

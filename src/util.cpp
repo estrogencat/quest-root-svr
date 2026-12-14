@@ -64,10 +64,10 @@ ProcResult RunHidden(const std::wstring& exe, const std::wstring& args, DWORD ti
 
     // only hand the pipe to the child, not every inheritable handle vrserver has open
     SIZE_T attr_size = 0;
-    InitializeProcThreadAttributeList(nullptr, 1, 0, &attr_size);
+    InitializeProcThreadAttributeList(nullptr, 2, 0, &attr_size);
     std::string attr_buf(attr_size, '\0');
     auto attrs = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attr_buf.data());
-    bool have_attrs = InitializeProcThreadAttributeList(attrs, 1, 0, &attr_size) &&
+    bool have_attrs = InitializeProcThreadAttributeList(attrs, 2, 0, &attr_size) &&
                       UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &wr,
                                                 sizeof wr, nullptr, nullptr);
 
@@ -77,6 +77,12 @@ ProcResult RunHidden(const std::wstring& exe, const std::wstring& args, DWORD ti
         CloseHandle(wr);
         return r;
     }
+
+    // puts it in the job from the start, so an adb server it starts lands there too. starting it
+    // paused and adding it afterwards crashes steamvr: steam's overlay only has room for 1024
+    // paused programs, and keeps counting past that.
+    HANDLE job = ChildJob();
+    if (job) UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_JOB_LIST, &job, sizeof job, nullptr, nullptr);
 
     STARTUPINFOEXW si{};
     si.StartupInfo.cb = sizeof si;
@@ -88,17 +94,14 @@ ProcResult RunHidden(const std::wstring& exe, const std::wstring& args, DWORD ti
     std::wstring cmd = L"\"" + exe + L"\" " + args;
     PROCESS_INFORMATION pi{};
     BOOL ok = CreateProcessW(exe.c_str(), cmd.data(), nullptr, nullptr, TRUE,
-                             CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED, nullptr,
-                             nullptr, &si.StartupInfo, &pi);
+                             CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT, nullptr, nullptr,
+                             &si.StartupInfo, &pi);
     DeleteProcThreadAttributeList(attrs);
     CloseHandle(wr);
     if (!ok) {
         CloseHandle(rd);
         return r;
     }
-    // joined before it runs, so an adb server it starts lands in the job too
-    if (HANDLE job = ChildJob()) AssignProcessToJobObject(job, pi.hProcess);
-    ResumeThread(pi.hThread);
     r.ran = true;
 
     auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
@@ -131,4 +134,98 @@ ProcResult RunHidden(const std::wstring& exe, const std::wstring& args, DWORD ti
     CloseHandle(pi.hProcess);
     CloseHandle(pi.hThread);
     return r;
+}
+
+bool HiddenShell::Open(const std::wstring& exe, const std::wstring& args) {
+    Close();
+    SECURITY_ATTRIBUTES sa{sizeof sa, nullptr, TRUE};
+    HANDLE in_rd = nullptr, out_wr = nullptr;
+    if (!CreatePipe(&in_rd, &in_, &sa, 0)) return false;
+    if (!CreatePipe(&out_, &out_wr, &sa, 0)) {
+        CloseHandle(in_rd);
+        Close();
+        return false;
+    }
+    SetHandleInformation(in_, HANDLE_FLAG_INHERIT, 0);
+    SetHandleInformation(out_, HANDLE_FLAG_INHERIT, 0);
+
+    // same care as in RunHidden
+    HANDLE shared[2] = {in_rd, out_wr};
+    SIZE_T attr_size = 0;
+    InitializeProcThreadAttributeList(nullptr, 2, 0, &attr_size);
+    std::string attr_buf(attr_size, '\0');
+    auto attrs = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attr_buf.data());
+    BOOL ok = InitializeProcThreadAttributeList(attrs, 2, 0, &attr_size);
+    if (ok) {
+        ok = UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, shared, sizeof shared, nullptr, nullptr);
+        HANDLE job = ChildJob();
+        if (job) UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_JOB_LIST, &job, sizeof job, nullptr, nullptr);
+        STARTUPINFOEXW si{};
+        si.StartupInfo.cb = sizeof si;
+        si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        si.StartupInfo.hStdInput = in_rd;
+        si.StartupInfo.hStdOutput = si.StartupInfo.hStdError = out_wr;
+        si.lpAttributeList = attrs;
+        std::wstring cmd = L"\"" + exe + L"\" " + args;
+        PROCESS_INFORMATION pi{};
+        ok = ok && CreateProcessW(exe.c_str(), cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT,
+                                  nullptr, nullptr, &si.StartupInfo, &pi);
+        DeleteProcThreadAttributeList(attrs);
+        if (ok) {
+            CloseHandle(pi.hThread);
+            proc_ = pi.hProcess;
+        }
+    }
+    CloseHandle(in_rd);
+    CloseHandle(out_wr);
+    if (!ok) Close();
+    return ok;
+}
+
+void HiddenShell::Close() {
+    if (in_) CloseHandle(in_);  // the shell ends by itself once nothing can be typed anymore
+    in_ = nullptr;
+    if (proc_) {
+        if (WaitForSingleObject(proc_, 300) != WAIT_OBJECT_0) TerminateProcess(proc_, 1);
+        CloseHandle(proc_);
+    }
+    proc_ = nullptr;
+    if (out_) CloseHandle(out_);
+    out_ = nullptr;
+}
+
+ProcResult HiddenShell::Run(const std::string& cmd, DWORD timeout_ms, const std::atomic<bool>* cancel) {
+    ProcResult r;
+    if (!proc_) return r;
+    // a line of its own after each command says it's done, and how it went
+    const std::string mark = "quest_done_" + std::to_string(++count_) + ":";
+    const std::string text = "( " + cmd + "\n) </dev/null 2>&1; r=$?; echo; echo " + mark + "$r\n";
+    DWORD wrote = 0;
+    if (!WriteFile(in_, text.data(), (DWORD)text.size(), &wrote, nullptr) || wrote != text.size()) {
+        Close();
+        return r;
+    }
+    r.ran = true;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    char buf[4096];
+    for (;;) {
+        DWORD avail = 0, n = 0;
+        const bool alive = PeekNamedPipe(out_, nullptr, 0, nullptr, &avail, nullptr);
+        if (alive && avail) {
+            if (ReadFile(out_, buf, std::min<DWORD>(avail, sizeof buf), &n, nullptr)) r.out.append(buf, n);
+            const size_t at = r.out.find("\n" + mark);
+            if (at != std::string::npos && r.out.find('\n', at + 1) != std::string::npos) {
+                r.exit_code = (DWORD)atoi(r.out.c_str() + at + 1 + mark.size());
+                r.out.resize(at);
+                return r;
+            }
+            continue;
+        }
+        if (!alive || (cancel && cancel->load()) || std::chrono::steady_clock::now() > deadline) {
+            r.timed_out = true;
+            Close();
+            return r;
+        }
+        Sleep(5);
+    }
 }

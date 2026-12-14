@@ -96,24 +96,28 @@ static uint64_t frame_hash(const uint8_t* buf) {
 
 #define PER_CAM 10
 
-// average brightness from a sparse grid of pixels
-static float frame_mean(const uint8_t* buf) {
-    float sig[NSIG], v, m = 0;
-    sig_var(buf, sig, &v);
-    for (int k = 0; k < NSIG; k++) m += sig[k];
-    return m / NSIG;
+// average brightness over the whole frame, dense enough that noise barely moves it
+static float frame_level(const uint8_t* buf) {
+    uint32_t s = 0;
+    for (size_t p = 0; p < IMG_BYTES; p += 61) s += buf[p];
+    return s / (IMG_BYTES / 61.0f);
 }
 
-// split a camera's buffers into bright room pictures and dark tracking ones. if they all look
-// alike (covered camera, pitch-black room) keep the last split, since it doesn't matter then
-static void classify(const float* bright, int* room, int c) {
+// split a camera's buffers into bright room pictures and dark tracking ones. in a dim room the
+// two are only a few levels apart (both sit near the sensor's black level), so this goes by each
+// buffer's smoothed level and skips buffers the camera has stopped using, whose old pictures
+// would throw the split off. if they all look alike (covered camera) keep the last split
+static void classify(const float* bright, const int* live, int* room, int c) {
+    int base = c * PER_CAM, n = 0;
+    for (int i = base; i < base + PER_CAM; i++) n += live[i];
     float lo = 1e9f, hi = -1e9f;
-    for (int i = c * PER_CAM; i < (c + 1) * PER_CAM; i++) {
+    for (int i = base; i < base + PER_CAM; i++) {
+        if (n >= 2 && !live[i]) continue;
         if (bright[i] < lo) lo = bright[i];
         if (bright[i] > hi) hi = bright[i];
     }
-    if (hi - lo < 12) return;
-    for (int i = c * PER_CAM; i < (c + 1) * PER_CAM; i++) room[i] = bright[i] > (lo + hi) / 2;
+    if (hi - lo < 1) return;
+    for (int i = base; i < base + PER_CAM; i++) room[i] = (n < 2 || live[i]) && bright[i] > (lo + hi) / 2;
 }
 
 // find a process by the start of its argv[0]
@@ -629,15 +633,18 @@ int main(int argc, char** argv) {
     // with dark controller-tracking ones, and which slots get which changes from boot to boot, so
     // tell them apart by brightness, kept up to date as frames come in
     if (ncam < NC * PER_CAM) { fprintf(stderr, "only %d camera buffers\n", ncam); return 1; }
-    int camof[MAX_FDS], room[MAX_FDS], cur[NC];
+    int camof[MAX_FDS], room[MAX_FDS], live[MAX_FDS], cur[NC];
     float bright[MAX_FDS];
+    long done_at[MAX_FDS];  // tick each buffer last got a finished picture
     for (int i = 0; i < ncam; i++) {
         camof[i] = i < NC * PER_CAM ? i / PER_CAM : -1;
         room[i] = 1;
-        bright[i] = camof[i] >= 0 ? frame_mean(cam[i]) : 0;
+        live[i] = 0;
+        done_at[i] = 0;
+        bright[i] = camof[i] >= 0 ? frame_level(cam[i]) : 0;
     }
     for (int c = 0; c < NC; c++) {
-        classify(bright, room, c);
+        classify(bright, live, room, c);
         cur[c] = c * PER_CAM;
         while (!room[cur[c]] && cur[c] < (c + 1) * PER_CAM - 1) cur[c]++;
     }
@@ -667,8 +674,14 @@ int main(int argc, char** argv) {
                 clock_gettime(CLOCK_MONOTONIC, &ct);
                 changed_ms[i] = (uint32_t)(ct.tv_sec * 1000 + ct.tv_nsec / 1000000);
             }
-            if (!changed && have_last[i] && changed_at[i] == tick - 1)
-                bright[i] = frame_mean(cam[i]);  // just finished
+            if (!changed && have_last[i] && changed_at[i] == tick - 1) {  // just finished
+                float lv = frame_level(cam[i]);
+                // the HAL moves which buffers it uses now and then, and one coming back into use
+                // may now hold the other kind of picture, so start it over rather than smoothing
+                bright[i] = done_at[i] && tick - done_at[i] < 100 ? bright[i] * 0.7f + lv * 0.3f : lv;
+                done_at[i] = tick;
+            }
+            live[i] = done_at[i] && tick - done_at[i] < 250;  // got a picture in the last second
             if (changed) changed_at[i] = tick;
             fresh[i] = have_last[i] && !changed ? changed_at[i] : 0;
             last[i] = hash[i];
@@ -677,7 +690,15 @@ int main(int argc, char** argv) {
 
         // each cell shows its camera's newest finished room picture
         int pick[NC];
-        for (int c = 0; c < NC; c++) classify(bright, room, c);
+        static int logged[MAX_FDS];
+        int moved = 0;
+        for (int c = 0; c < NC; c++) classify(bright, live, room, c);
+        for (int i = 0; i < NC * PER_CAM; i++) if (room[i] != logged[i]) { moved = 1; logged[i] = room[i]; }
+        if (moved) {
+            fprintf(stderr, "room buffers now:");
+            for (int i = 0; i < NC * PER_CAM; i++) if (room[i]) fprintf(stderr, " %d", i);
+            fprintf(stderr, "\n");
+        }
         for (int c = 0; c < NC; c++) {
             int best = -1;
             long bf = 0;

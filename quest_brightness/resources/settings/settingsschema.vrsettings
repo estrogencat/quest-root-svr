@@ -237,16 +237,16 @@
 				"off_label": "Off"
 			},
 			{
-				"name": "/settings/driver_quest_brightness/passthrough_lead_ms",
+				"name": "/settings/driver_quest_brightness/passthrough_noise_reduction",
 				"control": "slider",
 				"type": "int",
-				"label": "Passthrough Timing",
-				"title": "How far back in time the cameras' pictures are assumed to be taken, in milliseconds. If Room View smears or wobbles when you move your head, try changing this until it feels steadiest.",
+				"label": "Passthrough Noise Reduction",
+				"title": "Cleans up the grainy look of Room View, especially in dim rooms, by blending each picture with the ones before it while following your head. Higher is smoother. Anything moving is taken from the newest picture, so it shouldn't leave a trail.",
 				"min": 0,
-				"max": 30,
-				"step": 1,
-				"minLabel": "0 ms",
-				"maxLabel": "30 ms"
+				"max": 100,
+				"step": 5,
+				"minLabel": "Off",
+				"maxLabel": "Strong"
 			},
 			{
 				"name": "/settings/driver_quest_brightness/restore_on_exit",
