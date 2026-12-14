@@ -57,12 +57,15 @@ down, 0 and 3 the upper pair looking out to the sides.
 ### Usage
 
 ```
-qcam <stream|tcp|net> <factor> <port> <camera mask> [upper factor]
+QCAM_KEY=<key> qcam <stream|tcp|net> <factor> <port> <camera mask> [upper factor]
 qcam inject <process name> <library path> [seconds to wait for it]
 ```
 
 - `net` listens on the port for your whole network, `tcp` only for `adb forward`, and `stream`
   writes to its output for `adb exec-out`.
+- `QCAM_KEY` is a key you make up (16 to 64 characters), needed for `net` and `tcp`. Whoever connects
+  has to send it first, so nobody else on your network can watch your cameras. The add-on and the
+  viewer make a new random one each time. The pictures themselves aren't encrypted.
 - `factor` shrinks each picture (1 = 640x480, 2 = 320x240, ...). `upper factor` does the same for
   cameras 0 and 3, which the add-on sends at half size since they only fill the edges of the view.
 - `camera mask` picks the cameras, a bit per camera (15 = all four).

@@ -28,6 +28,7 @@
 #include <mutex>
 #include <utility>
 #include <optional>
+#include <random>
 #include <string>
 #include <thread>
 #include <functional>
@@ -765,10 +766,10 @@ private:
         {
             std::lock_guard<std::mutex> lk(m_);
             heat_cpu_ = (int)std::lround(h.cpu);
-            if (++heat_seen_count_ >= 3 || heat_level_ == HeatLevel::Unknown) {
+            if (++heat_seen_count_ >= 3 || (heat_level_ == HeatLevel::Unknown && seen == HeatLevel::Normal)) {
                 if (seen != heat_level_)
                     Log("headset is %s (cpu %.0f C, gpu %.0f C, battery %.0f C%s%s)", HeatText(seen), h.cpu, h.gpu, h.battery,
-                        h.capped ? "; held back: " : "", h.capped_what.c_str());
+                        h.capped_what.empty() ? "" : "; held back: ", h.capped_what.c_str());
                 heat_level_ = seen;
             }
         }
@@ -1393,6 +1394,14 @@ private:
         return true;
     }
 
+    // what the camera helper asks for before it sends any pictures, so only this pc can watch
+    static std::string NewViewKey() {
+        std::random_device rd;  // windows' secure random numbers
+        char key[33];
+        for (int i = 0; i < 4; i++) snprintf(key + i * 8, 9, "%08x", rd());
+        return key;
+    }
+
     static SOCKET ConnectTo(const std::string& host, int port) {
         addrinfo hints{}, *res = nullptr;
         hints.ai_family = AF_INET;
@@ -1578,7 +1587,7 @@ private:
         WSADATA wsa;
         WSAStartup(MAKEWORD(2, 2), &wsa);
         Adb adb(&stop_);
-        std::string running_on, adb_path;
+        std::string running_on, adb_path, view_key;
         int running_factor = 0;
         bool cal_read = false;
         auto idle_since = Clock::now();
@@ -1637,7 +1646,8 @@ private:
             int factors = cfg.passthrough_factor * 10 + cfg.passthrough_top_factor;
             if (running_on != serial || running_factor != factors) {
                 Log("starting the camera helper on the headset");
-                if (!adb.StartCamera(serial, HelperPath(), cfg.passthrough_factor, cfg.passthrough_top_factor,
+                view_key = NewViewKey();
+                if (!adb.StartCamera(serial, HelperPath(), view_key, cfg.passthrough_factor, cfg.passthrough_top_factor,
                                      kCameraPort, kCameraMask)) {
                     running_on.clear();
                     std::unique_lock<std::mutex> lk(m_);
@@ -1663,6 +1673,7 @@ private:
                 running_on.clear();
                 continue;
             }
+            send(s, view_key.data(), (int)view_key.size(), 0);
             ReceiveFrames(s, cfg.passthrough_factor, cfg.passthrough_top_factor);
             if (!stop_ && camera_.Wanted()) Log("lost the camera feed, reconnecting");
             closesocket(s);

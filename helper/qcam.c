@@ -50,12 +50,51 @@ static int writeall(int fd, const void* buf, size_t n) {
     return 0;
 }
 
-// waits for a viewer; gives up after a while with nobody, so a helper left behind (the pc went
-// away, steamvr was closed without stopping it) doesn't linger
+static long long now_ms(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec * 1000LL + t.tv_nsec / 1000000;
+}
+
+// a viewer has to send this before it gets any pictures, so nobody else on the network can watch.
+// whoever starts the helper picks it and passes it in QCAM_KEY
+#define KEY_MIN 16
+#define KEY_MAX 64
+static char view_key[KEY_MAX + 1];
+static size_t view_key_len;
+
+static int knows_key(int fd) {
+    char got[KEY_MAX];
+    size_t n = 0;
+    long long end = now_ms() + 2000;
+    while (n < view_key_len) {
+        long long left = end - now_ms();
+        struct pollfd p = {fd, POLLIN, 0};
+        if (left <= 0 || poll(&p, 1, (int)left) <= 0) return 0;
+        ssize_t r = read(fd, got + n, view_key_len - n);
+        if (r <= 0) return 0;
+        n += r;
+    }
+    // looks at every letter, so the time it takes gives nothing away
+    unsigned char diff = 0;
+    for (size_t i = 0; i < view_key_len; i++) diff |= got[i] ^ view_key[i];
+    return diff == 0;
+}
+
+// waits for a viewer with the right key; gives up after a while with nobody, so a helper left
+// behind (the pc went away, steamvr was closed without stopping it) doesn't linger
 static int accept_viewer(int ls) {
-    struct pollfd p = {ls, POLLIN, 0};
-    if (poll(&p, 1, 120 * 1000) <= 0) return -1;
-    return accept(ls, 0, 0);
+    long long end = now_ms() + 120 * 1000;
+    for (;;) {
+        long long left = end - now_ms();
+        struct pollfd p = {ls, POLLIN, 0};
+        if (left <= 0 || poll(&p, 1, (int)left) <= 0) return -1;
+        int fd = accept(ls, 0, 0);
+        if (fd < 0) continue;
+        if (knows_key(fd)) return fd;
+        close(fd);
+        fprintf(stderr, "turned away a viewer without the key\n");
+    }
 }
 
 static long ptr(int req, pid_t pid, void* addr, void* data) { return ptrace(req, pid, addr, data); }
@@ -376,6 +415,15 @@ int main(int argc, char** argv) {
     // usage: qcam [stream|tcp|net|probe|diag|rate] [factor] [port] [camera mask] [top factor]
     const char* mode = argc > 1 ? argv[1] : "stream";
     if (!strcmp(mode, "inject") && argc > 3) return do_inject(argv[2], argv[3], argc > 4 ? atoi(argv[4]) : 0);
+    if (!strcmp(mode, "net") || !strcmp(mode, "tcp")) {
+        const char* k = getenv("QCAM_KEY");
+        view_key_len = k ? strlen(k) : 0;
+        if (view_key_len < KEY_MIN || view_key_len > KEY_MAX) {
+            fprintf(stderr, "failed: QCAM_KEY has to be %d to %d characters\n", KEY_MIN, KEY_MAX);
+            return 1;
+        }
+        memcpy(view_key, k, view_key_len);
+    }
     int factor = argc > 2 ? atoi(argv[2]) : 2;
     int interval = argc > 3 ? atoi(argv[3]) : 0;
     int cell_mask = argc > 4 ? atoi(argv[4]) & 15 : 15;  // which cameras to send (bit per camera)
@@ -569,7 +617,7 @@ int main(int argc, char** argv) {
         in.sin_family = AF_INET;
         in.sin_port = htons(port);
         in.sin_addr.s_addr = htonl(is_net ? INADDR_ANY : INADDR_LOOPBACK);
-        if (bind(ls, (struct sockaddr*)&in, sizeof in) || listen(ls, 1)) { perror("tcp bind"); return 1; }
+        if (bind(ls, (struct sockaddr*)&in, sizeof in) || listen(ls, 8)) { perror("tcp bind"); return 1; }
         fprintf(stderr, "QCAM_LISTENING port=%d\n", port);
         out_fd = accept_viewer(ls);
         if (out_fd < 0) { fprintf(stderr, "nobody connected, stopping\n"); return 1; }

@@ -78,7 +78,7 @@ public:
 
     // starts the camera helper (qcam) on the headset: it hands over the camera images once, then
     // serves the chosen cameras (bit per camera) on a tcp port over wifi
-    bool StartCamera(const std::string& serial, const std::wstring& local_binary, int factor, int top_factor, int port,
+    bool StartCamera(const std::string& serial, const std::wstring& local_binary, const std::string& view_key, int factor, int top_factor, int port,
                      int mask);
     void StopCamera(const std::string& serial);
     // makes a port on the headset reachable on this pc's localhost (for usb)

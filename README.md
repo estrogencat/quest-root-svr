@@ -236,7 +236,7 @@ The fan driver limits the fan to the `max-rpm` in the device tree (7000), and pu
 
 #### Camera Passthrough
 
-The cameras are read by a small helper the add-on copies to the headset (`/data/local/tmp/qcam`). It borrows the camera buffers from the headset's sensors service once, then sends pictures to the PC over Wi-Fi (port 27800). Its source and a desktop camera viewer are in [`helper`](helper), along with how it works.
+The cameras are read by a small helper the add-on copies to the headset (`/data/local/tmp/qcam`). It borrows the camera buffers from the headset's sensors service once, then sends pictures to the PC over Wi-Fi (port 27800). Only your PC can watch them: the add-on makes a new random key each time, and the helper turns away anything that doesn't have it. Its source and a desktop camera viewer are in [`helper`](helper), along with how it works.
 
 SteamVR's Room View was made for the Valve Index, whose cameras are part of the headset itself. Here the headset belongs to Virtual Desktop's driver, so the add-on hooks Virtual Desktop's headset as SteamVR adds it (`IVRServerDriverHost::TrackedDeviceAdded`) and answers SteamVR's request for its `IVRCameraComponent_003`. To get there in time, the add-on loads with the headset drivers (`hmd_presence` in its manifest, and a high `loadPriority`). Frames go to SteamVR as YUYV (like the Index sends them, which SteamVR's edge and ghost styles need) through the block queue Room View reads from (`/lighthouse/camera/raw_frames`, `IVRBlockQueue_005`), with each frame's capture time in its paths. The approach follows [openvr_camera_sim](https://github.com/Rectus/openvr_camera_sim).
 

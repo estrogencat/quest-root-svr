@@ -6,7 +6,7 @@
 #   python qcam_view.py                 # 320x240 cells
 #   python qcam_view.py --factor 4      # smaller, less bandwidth
 #   python qcam_view.py --bench         # no window, just print the frame rate
-import argparse, os, socket, subprocess, sys, tempfile, time, tkinter as tk
+import argparse, os, secrets, socket, subprocess, sys, tempfile, time, tkinter as tk
 
 try:
     from PIL import Image, ImageTk  # optional: much faster display than tk's own loader
@@ -41,8 +41,9 @@ def start_device(serial, factor, port, direct=False):
     if adb(serial, "push", local, DEV).returncode:
         sys.exit("adb push failed - is the headset connected?")
     adb(serial, "shell", "su -c 'chmod 755 %s'" % DEV)
-    adb(serial, "shell", "su -c 'nohup %s %s %d %d >/data/local/tmp/qcam.log 2>&1 &'"
-        % (DEV, "net" if direct else "tcp", factor, port))
+    key = secrets.token_hex(16)  # the helper only sends pictures to whoever has this
+    adb(serial, "shell", "su -c 'QCAM_KEY=%s nohup %s %s %d %d >/data/local/tmp/qcam.log 2>&1 &'"
+        % (key, DEV, "net" if direct else "tcp", factor, port))
     # wait for it to inject and start listening
     for _ in range(20):
         time.sleep(0.3)
@@ -53,6 +54,7 @@ def start_device(serial, factor, port, direct=False):
             sys.exit("device helper failed:\n" + log)
     if not direct:
         adb(serial, "forward", "tcp:%d" % port, "tcp:%d" % port)
+    return key
 
 
 class Cells(list):
@@ -120,9 +122,10 @@ def main():
     # over wifi adb, connect straight to the headset: adb's own tunnel is what made video come in bursts
     host = a.serial.rsplit(":", 1)[0] if a.serial and ":" in a.serial else None
     direct = host is not None and not a.adb
-    start_device(a.serial, a.factor, a.port, direct)
+    key = start_device(a.serial, a.factor, a.port, direct)
     sock = socket.create_connection((host if direct else "127.0.0.1", a.port), timeout=5)
     sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    sock.sendall(key.encode())
     sock.settimeout(10)  # the headset spends a few seconds learning which buffer is which camera
     blank = bytes(cell_bytes)
     cells = Cells([blank] * NC)

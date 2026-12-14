@@ -345,7 +345,7 @@ bool Adb::StartFanBoost(const std::string& serial, int percent) {
 Heat Adb::ReadHeat(const std::string& serial) {
     // grep -H prints file:value for many files from one process, which keeps this quick
     ProcResult r = Run("-s " + serial +
-                           " shell \"cd /sys/class/thermal && grep -H . thermal_zone*/type thermal_zone*/temp 2>/dev/null;"
+                           " shell \"cd /sys/class/thermal && grep -H . thermal_zone*/type thermal_zone*/temp cooling_device*/type cooling_device*/cur_state 2>/dev/null;"
                            " cd /sys/devices/system/cpu/cpufreq && grep -H . policy*/scaling_max_freq policy*/cpuinfo_max_freq;"
                            " echo gpu:$(cat /sys/class/kgsl/kgsl-3d0/max_gpuclk) $(cat /sys/class/kgsl/kgsl-3d0/devfreq/available_frequencies);"
                            " dumpsys thermalservice | grep -m1 'Thermal Status'\"",
@@ -353,7 +353,7 @@ Heat Adb::ReadHeat(const std::string& serial) {
     Heat h;
     if (!r.ran || r.timed_out || r.exit_code != 0) return h;
     std::map<std::string, std::string> type;
-    std::map<std::string, double> temp;
+    std::map<std::string, double> temp, cooling;
     std::map<std::string, double> scaling, full;
     double gpu_max = 0, gpu_top = 0;
     size_t at = 0;
@@ -370,6 +370,7 @@ Heat Adb::ReadHeat(const std::string& serial) {
         std::string file = slash == std::string::npos ? "" : key.substr(slash + 1);
         if (file == "type") type[dir] = val;
         else if (file == "temp") temp[dir] = atof(val.c_str());
+        else if (file == "cur_state") cooling[dir] = atof(val.c_str());
         else if (file == "scaling_max_freq") scaling[dir] = atof(val.c_str());
         else if (file == "cpuinfo_max_freq") full[dir] = atof(val.c_str());
         else if (key == "gpu") {
@@ -390,13 +391,23 @@ Heat Adb::ReadHeat(const std::string& serial) {
         else if (starts(name, "gpuss-") && ends(name, "-usr")) h.gpu = std::max(h.gpu, c);
         else if (name == "battery") h.battery = c;
     }
+    // the headset also lowers its speed limits for a second at a time just to save power, so they
+    // only count while something is being held back because of heat
+    bool heat_limit = false;
+    for (auto& [dir, state] : cooling) {
+        const std::string& name = type[dir];
+        if (state > 0 && (starts(name, "thermal-") || starts(name, "cpu-isolate"))) heat_limit = true;
+    }
+    if (!heat_limit) {
+        h.ok = h.cpu > 0;
+        return h;
+    }
+    h.capped = true;
     for (auto& [dir, f] : full)
         if (scaling.count(dir) && scaling[dir] < f * 0.95) {
-            h.capped = true;
             h.capped_what += (h.capped_what.empty() ? "" : ", ") + dir + " at " + std::to_string((int)(scaling[dir] / f * 100)) + "%";
         }
     if (gpu_top > 0 && gpu_max < gpu_top * 0.95) {
-        h.capped = true;
         h.capped_what += (h.capped_what.empty() ? "" : ", ") + std::string("gpu at ") + std::to_string((int)(gpu_max / gpu_top * 100)) + "%";
     }
     h.ok = h.cpu > 0;
@@ -449,8 +460,8 @@ static const char kCameraLog[] = "/data/local/tmp/qcam.log";
 static const char kKillCamera[] =
     "pkill -9 -x qcam; true";
 
-bool Adb::StartCamera(const std::string& serial, const std::wstring& local_binary, int factor, int top_factor, int port,
-                      int mask) {
+bool Adb::StartCamera(const std::string& serial, const std::wstring& local_binary, const std::string& view_key,
+                      int factor, int top_factor, int port, int mask) {
     StopCamera(serial);
     ProcResult r = Run("-s " + serial + " push \"" + Narrow(local_binary) + "\" " + kCameraPath, 15000);
     if (r.out.find("pushed") == std::string::npos) {
@@ -458,8 +469,8 @@ bool Adb::StartCamera(const std::string& serial, const std::wstring& local_binar
         return false;
     }
     char cmd[256];
-    snprintf(cmd, sizeof cmd, "chmod 755 %s; nohup %s net %d %d %d %d >%s 2>&1 &", kCameraPath, kCameraPath, factor,
-             port, mask, top_factor, kCameraLog);
+    snprintf(cmd, sizeof cmd, "chmod 755 %s; QCAM_KEY=%s nohup %s net %d %d %d %d >%s 2>&1 &", kCameraPath,
+             view_key.c_str(), kCameraPath, factor, port, mask, top_factor, kCameraLog);
     r = Run("-s " + serial + " shell \"su -c '" + cmd + "'\"", 8000);
     if (!r.ran || r.timed_out) return false;
     // it injects into the sensors service and then starts listening
