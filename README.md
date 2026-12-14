@@ -93,31 +93,31 @@ You'll find these in **SteamVR Settings → Quest Root Tools**.
 | Setting | What it does |
 | --- | --- |
 | **Status** | Whether it's connected, or what's stopping it from working. |
-| **Headset Heat** | Whether your headset is slowing itself down to cool off, which can make the picture stutter. |
-| **Headset Temperature** | How hot your headset's processor is. Around 70–85 °C is normal while streaming. |
+| **Headset Temperature** | How hot your headset's processor is, and whether it's slowing itself down to cool off, which can make the picture stutter. Around 70–85 °C is normal while streaming. |
 | **Control Brightness** | Turn this off to put your headset back to normal brightness and hide SteamVR's brightness slider. |
 | **Brightness** | How bright your screen is, from the dimmest the backlight can go up to full. It's the same as SteamVR's Display Brightness. |
+| **Smooth Changes** \* | Fades between brightness levels instead of jumping straight to the new one. |
+| **Reset When SteamVR Closes** \* | Sets your headset back to normal brightness when you close SteamVR. |
+| **Check Brightness Every** \* | Your headset can go back to normal brightness after it sleeps, so the add-on sets it again this often. |
 | **Night Display** | Makes the picture warmer. It's the same as Night display in your Quest's quick settings, and they stay in step. Needs root. (SteamVR's own Night Mode doesn't work through Virtual Desktop, so use this instead.) |
-| **Night Display Warmth** | How warm Night Display makes the picture. |
-| **Smooth Changes** | Fades between brightness levels instead of jumping straight to the new one. |
+| **Warmth** | How warm Night Display makes the picture. Lower is warmer. |
 | **Screen Off When Taken Off** | Turns the screen off while you're not wearing the headset, and fades it back in when you put it on. |
-| **Tell SteamVR When It's Taken Off** | Lets SteamVR and your games know when you take the headset off, so they can pause and SteamVR's own idle settings work. |
-| **Camera Passthrough** | Lets you see around you in SteamVR's Room View, using the headset's cameras. Quest 2 only for now. Off unless you turn it on. See [Camera Passthrough](#camera-passthrough). |
-| **Passthrough Noise Reduction** | Cleans up the grainy look of Room View, especially in dim rooms. Higher is smoother. Off shows the cameras' plain pictures. |
-| **Fan Boost** | Runs the fan faster than normal (at **Fan Speed**) while SteamVR is open. It's louder, but keeps the headset cooler. It goes back to normal when SteamVR closes. Off unless you turn it on. |
-| **Fan Speed** | How fast Fan Boost runs the fan, from 40% to 100% (about 10,000 rpm). If the headset wants the fan faster on its own, it still gets it. |
-| **Boost Fan When Hot** | Turns Fan Boost on by itself while your headset is slowing down to cool off, and back off once it's cooled down. |
+| **Tell SteamVR When It's Taken Off** \* | Lets SteamVR and your games know when you take the headset off, so they can pause and SteamVR's own idle settings work. |
+| **Fan Boost** | Runs the fan faster than normal (at **Fan Boost Speed**) while SteamVR is open. It's louder, but keeps the headset cooler. **Auto** only does it while your headset is slowing down to cool off. Off unless you change it. |
+| **Fan Boost Speed** | How fast Fan Boost runs the fan, from 40% to 100% (about 10,000 rpm). If the headset wants the fan faster on its own, it still gets it. |
 | **Use Guardian as Play Area** | Sets SteamVR's play area and chaperone to your Guardian. See [Guardian as Play Area](#guardian-as-play-area). |
-| **One Hand, One Controller** | Lets you use hand tracking on one hand while holding a controller in the other. Needs root. Off unless you turn it on. See [Hand Tracking](#hand-tracking). |
+| **Camera Passthrough** | Lets you see around you in SteamVR's Room View, using the headset's cameras. Quest 2 only for now. Off unless you turn it on. See [Camera Passthrough](#camera-passthrough). |
+| **Noise Reduction** | Cleans up the grainy look of Room View, especially in dim rooms. Higher is smoother. 0 shows the cameras' plain pictures. |
 | **Hand Models** | Shows a hand instead of a controller for Virtual Desktop's tracked hands. Needs root. Off unless you turn it on. See [Hand Tracking](#hand-tracking). |
-| **Reset When SteamVR Closes** | Sets your headset back to normal brightness when you close SteamVR. |
+| **One Hand, One Controller** | Lets you use hand tracking on one hand while holding a controller in the other. Needs root. Off unless you turn it on. See [Hand Tracking](#hand-tracking). |
 | **Find Headset** | If your headset is plugged in with USB, it switches it to wireless and saves its address. If not, it looks for your headset on your network. |
-| **Enter Address Manually** | Opens a window on your desktop where you can type in the IP address and port yourself. The port is 5555 unless you changed it. |
 | **Setup Guide** | Opens this guide. |
-| **Follow Virtual Desktop** | If your headset gets a new IP address, the add-on finds it again through Virtual Desktop's connection. |
-| **Check Brightness Every** | Your headset can go back to normal brightness after it sleeps, so the add-on sets it again this often. |
+| **Enter Address Manually** \* | Opens a window on your desktop where you can type in the IP address and port yourself. The port is 5555 unless you changed it. |
+| **Follow Virtual Desktop** \* | If your headset gets a new IP address, the add-on finds it again through Virtual Desktop's connection. |
 
-**Status** is filled in by the add-on, so changing it yourself doesn't do anything.
+\* Only shows up when **Advanced Settings** is set to **Show**, at the bottom left of SteamVR's settings.
+
+Some settings only show up while the one above them is on.
 
 The buttons that open things (like **Enter Address Manually**) open on your PC's desktop. If you're in VR, you can see them through Virtual Desktop's desktop view.
 
@@ -157,7 +157,7 @@ The picture is put together from all four of the headset's tracking cameras, the
 
 The first time you look around in Room View, the add-on works out how late the cameras' pictures arrive, so the view lines up with your head better after a few seconds of moving.
 
-In a dim room the cameras get grainy. **Passthrough Noise Reduction** smooths that out by blending each picture with the ones before it, following your head as it turns so the room stays sharp. Anything that moves comes straight from the newest picture, so it doesn't leave a trail. It changes right away too.
+In a dim room the cameras get grainy. **Noise Reduction** smooths that out by blending each picture with the ones before it, following your head as it turns so the room stays sharp. Anything that moves comes straight from the newest picture, so it doesn't leave a trail. It changes right away too.
 
 It uses a bit of extra Wi-Fi while Room View is open, and nothing while it isn't.
 
@@ -232,7 +232,7 @@ The Quest's face sensor is handled by the headset's helper chip, which only repo
 
 When the screen is turned off, the add-on leaves a note on the headset (`/data/local/tmp/quest_screen_off`) with the brightness to go back to. If SteamVR closes or crashes before turning it back on, the watcher script sees the note, checks the face sensor's latest state in the log about once a second, and turns the screen back on once the headset has been worn for a few seconds.
 
-The fan driver limits the fan to the `max-rpm` in the device tree (7000), and pulls it back down within a few seconds if anything goes past it. Fan Boost runs a small script (`/data/local/tmp/quest_fan_boost.sh`) that writes the chosen power (Fan Speed, out of 255) to the fan's `pwm` file every half second; full power keeps it at about 10,000 rpm. It only ever raises the value, so if the fan driver wants more because the headset is hot, it gets it. The add-on rewrites the chosen power in `/data/local/tmp/quest_fan.level` each time it checks in. When the script stops, the driver takes over again. If SteamVR closes without the add-on getting to stop it (for example when another add-on crashes SteamVR), the script notices the add-on hasn't checked in for 3 minutes and stops by itself.
+The fan driver limits the fan to the `max-rpm` in the device tree (7000), and pulls it back down within a few seconds if anything goes past it. Fan Boost runs a small script (`/data/local/tmp/quest_fan_boost.sh`) that writes the chosen power (Fan Boost Speed, out of 255) to the fan's `pwm` file every half second; full power keeps it at about 10,000 rpm. It only ever raises the value, so if the fan driver wants more because the headset is hot, it gets it. The add-on rewrites the chosen power in `/data/local/tmp/quest_fan.level` each time it checks in. When the script stops, the driver takes over again. If SteamVR closes without the add-on getting to stop it (for example when another add-on crashes SteamVR), the script notices the add-on hasn't checked in for 3 minutes and stops by itself.
 
 #### Camera Passthrough
 

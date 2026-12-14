@@ -4,153 +4,111 @@
 		"show_without_hmd": true,
 		"values": [
 			{
-				"name": "/settings/driver_quest_brightness/status",
-				"control": "select",
-				"type": "int",
-				"label": "Status",
-				"text": "Filled in automatically. Changing it does nothing.",
-				"options": [
-					{
-						"value": 0,
-						"label": "Starting up"
-					},
-			{
-				"name": "/settings/driver_quest_brightness/headset_heat",
-				"control": "select",
-				"type": "int",
-				"label": "Headset Heat",
-				"text": "Whether your headset is slowing itself down to cool off, which can make the picture stutter. Filled in automatically. Changing it does nothing.",
-				"options": [
-					{
-						"value": 0,
-						"label": "Not connected"
-					},
-					{
-						"value": 1,
-						"label": "Normal"
-					},
-					{
-						"value": 2,
-						"label": "Slowing down to cool off"
-					},
-					{
-						"value": 3,
-						"label": "Very hot"
-					}
-				]
+				"name": "/driver_quest_brightness/status_text",
+				"control": "label",
+				"label": "Status"
 			},
 			{
-				"name": "/settings/driver_quest_brightness/headset_temperature",
-				"control": "slider",
-				"type": "int",
+				"name": "/driver_quest_brightness/heat_text",
+				"control": "label",
 				"label": "Headset Temperature",
-				"title": "How hot your headset's processor is, in °C. Around 70-85 °C is normal while streaming. Filled in automatically. Changing it does nothing.",
-				"min": 20,
-				"max": 110,
-				"step": 1,
-				"minLabel": "20 °C",
-				"maxLabel": "110 °C"
+				"text": "How hot your headset's processor is. 70-85 °C is normal while streaming. If it gets too hot, the headset slows itself down, which can make the picture stutter."
 			},
-					{
-						"value": 1,
-						"label": "Searching"
-					},
-					{
-						"value": 2,
-						"label": "Connected"
-					},
-					{
-						"value": 3,
-						"label": "Turned off"
-					},
-					{
-						"value": 4,
-						"label": "ADB not installed"
-					},
-					{
-						"value": 5,
-						"label": "Allow USB debugging"
-					},
-					{
-						"value": 6,
-						"label": "Can't reach headset"
-					},
-					{
-						"value": 7,
-						"label": "Not set up yet"
-					},
-					{
-						"value": 8,
-						"label": "Headset not on Wi-Fi"
-					},
-					{
-						"value": 9,
-						"label": "Wireless setup failed"
-					},
-					{
-						"value": 10,
-						"label": "Headset not found"
-					},
-					{
-						"value": 11,
-						"label": "Root access needed"
-					},
-					{
-						"value": 12,
-						"label": "Headset not supported"
-					}
-				]
+			{
+				"name": "/driver_quest_brightness/space_screen",
+				"control": "label",
+				"label": ""
+			},
+			{
+				"name": "/driver_quest_brightness/heading_screen",
+				"control": "label",
+				"label": "SCREEN"
 			},
 			{
 				"name": "/settings/driver_quest_brightness/control_brightness",
 				"control": "toggle",
 				"type": "bool",
 				"label": "Control Brightness",
-				"text": "Lets you turn your headset's screen down further than the Quest normally allows, using Display Brightness in SteamVR's video settings.",
+				"text": "Lets you turn your headset's screen down further than the Quest normally allows. You can also use Display Brightness in SteamVR's video settings.",
 				"on_label": "On",
-				"off_label": "Off"
-			},
-			{
-				"name": "/settings/driver_quest_brightness/brightness",
-				"control": "slider",
-				"type": "int",
-				"label": "Brightness",
-				"title": "How bright your headset's screen is. Each step looks about the same change, from the lowest the backlight can go up to full. This is the same as Display Brightness in SteamVR's video settings and quick settings.",
-				"min": 1,
-				"max": 100,
-				"step": 1,
-				"minLabel": "Dimmest",
-				"maxLabel": "Full"
+				"off_label": "Off",
+				"on_subsection": [
+					{
+						"name": "/settings/driver_quest_brightness/brightness",
+						"control": "slider",
+						"type": "int",
+						"label": "Brightness",
+						"min": 1,
+						"max": 100,
+						"step": 1
+					},
+					{
+						"name": "/settings/driver_quest_brightness/smooth_changes",
+						"control": "toggle",
+						"type": "bool",
+						"label": "Smooth Changes",
+						"text": "Fades between brightness levels instead of jumping straight to the new one, so it's easier on your eyes.",
+						"on_label": "On",
+						"off_label": "Off",
+						"advanced_only": true
+					},
+					{
+						"name": "/settings/driver_quest_brightness/restore_on_exit",
+						"control": "toggle",
+						"type": "bool",
+						"label": "Reset When SteamVR Closes",
+						"text": "Sets your headset back to normal brightness when you close SteamVR, so its own menus aren't dim.",
+						"on_label": "On",
+						"off_label": "Off",
+						"advanced_only": true
+					},
+					{
+						"name": "/settings/driver_quest_brightness/reapply_seconds",
+						"control": "segment",
+						"type": "int",
+						"label": "Check Brightness Every",
+						"text": "Your headset can go back to normal brightness after it sleeps, so this sets it again every so often.",
+						"options": [
+							{
+								"value": 5,
+								"label": "5 s"
+							},
+							{
+								"value": 15,
+								"label": "15 s"
+							},
+							{
+								"value": 30,
+								"label": "30 s"
+							},
+							{
+								"value": 60,
+								"label": "60 s"
+							}
+						],
+						"advanced_only": true
+					}
+				]
 			},
 			{
 				"name": "/settings/driver_quest_brightness/night_display",
 				"control": "toggle",
 				"type": "bool",
 				"label": "Night Display",
-				"text": "Makes the picture warmer, easier on your eyes at night. It's the same as Night display in your Quest's quick settings, and they stay in step. Needs root.",
+				"text": "Makes the picture warmer, so it's easier on your eyes at night. It's the same as Night display in your Quest's quick settings, and they stay in step. Needs root.",
 				"on_label": "On",
-				"off_label": "Off"
-			},
-			{
-				"name": "/settings/driver_quest_brightness/night_display_kelvin",
-				"control": "slider",
-				"type": "int",
-				"label": "Night Display Warmth",
-				"title": "How warm Night Display makes the picture.",
-				"min": 2000,
-				"max": 5000,
-				"step": 100,
-				"minLabel": "Very warm",
-				"maxLabel": "Slightly warm"
-			},
-			{
-				"name": "/settings/driver_quest_brightness/smooth_changes",
-				"control": "toggle",
-				"type": "bool",
-				"label": "Smooth Changes",
-				"text": "Fades between brightness levels instead of jumping straight to the new one, so it's easier on your eyes.",
-				"on_label": "On",
-				"off_label": "Off"
+				"off_label": "Off",
+				"on_subsection": [
+					{
+						"name": "/settings/driver_quest_brightness/night_display_kelvin",
+						"control": "slider",
+						"type": "int",
+						"label": "Warmth (lower is warmer)",
+						"min": 2000,
+						"max": 5000,
+						"step": 100
+					}
+				]
 			},
 			{
 				"name": "/settings/driver_quest_brightness/display_off_when_removed",
@@ -168,37 +126,58 @@
 				"label": "Tell SteamVR When It's Taken Off",
 				"text": "Lets SteamVR and your games know when you take your headset off, like an Index does, so they can pause.",
 				"on_label": "On",
-				"off_label": "Off"
+				"off_label": "Off",
+				"advanced_only": true
 			},
 			{
-				"name": "/settings/driver_quest_brightness/fan_boost",
-				"control": "toggle",
-				"type": "bool",
+				"name": "/driver_quest_brightness/space_cooling",
+				"control": "label",
+				"label": ""
+			},
+			{
+				"name": "/driver_quest_brightness/heading_cooling",
+				"control": "label",
+				"label": "COOLING"
+			},
+			{
+				"name": "/settings/driver_quest_brightness/fan_mode",
+				"control": "segment",
+				"type": "int",
 				"label": "Fan Boost",
-				"text": "Runs your headset's fan faster than the Quest normally lets it go while SteamVR is open, at the speed set below. It's louder, but keeps the headset cooler. It goes back to normal when SteamVR closes.",
-				"on_label": "On",
-				"off_label": "Off"
+				"text": "Runs your headset's fan faster than the Quest normally lets it go while SteamVR is open. It's louder, but keeps the headset cooler. Auto only does it while your headset is slowing down to cool off.",
+				"options": [
+					{
+						"value": 0,
+						"label": "Off"
+					},
+					{
+						"value": 1,
+						"label": "Auto"
+					},
+					{
+						"value": 2,
+						"label": "Always"
+					}
+				]
 			},
 			{
 				"name": "/settings/driver_quest_brightness/fan_speed",
 				"control": "slider",
 				"type": "int",
-				"label": "Fan Speed",
-				"title": "How fast Fan Boost runs the fan. 100% is about 10,000 rpm. It doesn't go lower than 40%, so the headset can't overheat, and if the headset wants the fan faster on its own, it still gets it.",
+				"label": "Fan Boost Speed (%)",
 				"min": 40,
 				"max": 100,
-				"step": 5,
-				"minLabel": "40%",
-				"maxLabel": "100%"
+				"step": 5
 			},
 			{
-				"name": "/settings/driver_quest_brightness/fan_when_hot",
-				"control": "toggle",
-				"type": "bool",
-				"label": "Boost Fan When Hot",
-				"text": "Turns Fan Boost on by itself while your headset is slowing down to cool off, at the speed set above, and back off once it's cooled down for a couple of minutes.",
-				"on_label": "On",
-				"off_label": "Off"
+				"name": "/driver_quest_brightness/space_room",
+				"control": "label",
+				"label": ""
+			},
+			{
+				"name": "/driver_quest_brightness/heading_room",
+				"control": "label",
+				"label": "ROOM"
 			},
 			{
 				"name": "/settings/driver_quest_brightness/guardian_play_area",
@@ -206,6 +185,46 @@
 				"type": "bool",
 				"label": "Use Guardian as Play Area",
 				"text": "Sets SteamVR's play area and chaperone to your Quest's Guardian, so you only draw it once. It updates by itself when you redraw your Guardian or recenter. Without root, it uses the rectangle inside your Guardian instead of its exact shape.",
+				"on_label": "On",
+				"off_label": "Off"
+			},
+			{
+				"name": "/settings/driver_quest_brightness/camera_passthrough",
+				"control": "toggle",
+				"type": "bool",
+				"label": "Camera Passthrough",
+				"text": "Lets you see around you in SteamVR's Room View (double-click the system button), using all four of your headset's cameras. Made for the Quest 2, so it probably won't work on other headsets yet. Only works through Virtual Desktop. Restart SteamVR after turning it on.",
+				"on_label": "On",
+				"off_label": "Off",
+				"on_subsection": [
+					{
+						"name": "/settings/driver_quest_brightness/passthrough_noise_reduction",
+						"control": "slider",
+						"type": "int",
+						"label": "Noise Reduction (%)",
+						"min": 0,
+						"max": 100,
+						"step": 5
+					}
+				],
+				"requires_restart": true
+			},
+			{
+				"name": "/driver_quest_brightness/space_hands",
+				"control": "label",
+				"label": ""
+			},
+			{
+				"name": "/driver_quest_brightness/heading_hands",
+				"control": "label",
+				"label": "HANDS"
+			},
+			{
+				"name": "/settings/driver_quest_brightness/hand_models",
+				"control": "toggle",
+				"type": "bool",
+				"label": "Hand Models",
+				"text": "Shows a hand instead of a controller for Virtual Desktop's tracked hands, using Meta's own hand shape from your headset. Games that show their own hands aren't affected. Needs root. The first time, Virtual Desktop restarts on your headset to get the hand shape, then restart SteamVR.",
 				"on_label": "On",
 				"off_label": "Off"
 			},
@@ -219,43 +238,14 @@
 				"off_label": "Off"
 			},
 			{
-				"name": "/settings/driver_quest_brightness/hand_models",
-				"control": "toggle",
-				"type": "bool",
-				"label": "Hand Models",
-				"text": "Shows a hand instead of a controller for Virtual Desktop's tracked hands, using Meta's own hand shape from your headset. The fingers bend along with your own. Games that show their own hands aren't affected. Needs root. The first time, Virtual Desktop restarts on your headset to get the hand shape, then restart SteamVR.",
-				"on_label": "On",
-				"off_label": "Off"
+				"name": "/driver_quest_brightness/space_connection",
+				"control": "label",
+				"label": ""
 			},
 			{
-				"name": "/settings/driver_quest_brightness/camera_passthrough",
-				"control": "toggle",
-				"type": "bool",
-				"label": "Camera Passthrough",
-				"text": "Lets you see around you in SteamVR's Room View (double-click the system button), using all four of your headset's cameras. Made for the Quest 2, so it probably won't work on other headsets yet. Only works through Virtual Desktop. Restart SteamVR after turning it on.",
-				"on_label": "On",
-				"off_label": "Off"
-			},
-			{
-				"name": "/settings/driver_quest_brightness/passthrough_noise_reduction",
-				"control": "slider",
-				"type": "int",
-				"label": "Passthrough Noise Reduction",
-				"title": "Cleans up the grainy look of Room View, especially in dim rooms, by blending each picture with the ones before it while following your head. Higher is smoother. Anything moving is taken from the newest picture, so it shouldn't leave a trail.",
-				"min": 0,
-				"max": 100,
-				"step": 5,
-				"minLabel": "Off",
-				"maxLabel": "Strong"
-			},
-			{
-				"name": "/settings/driver_quest_brightness/restore_on_exit",
-				"control": "toggle",
-				"type": "bool",
-				"label": "Reset When SteamVR Closes",
-				"text": "Sets your headset back to normal brightness when you close SteamVR, so its own menus aren't dim.",
-				"on_label": "On",
-				"off_label": "Off"
+				"name": "/driver_quest_brightness/heading_connection",
+				"control": "label",
+				"label": "CONNECTION"
 			},
 			{
 				"name": "/settings/driver_quest_brightness/find_headset",
@@ -267,15 +257,6 @@
 				"off_label": "Start"
 			},
 			{
-				"name": "/settings/driver_quest_brightness/enter_address",
-				"control": "toggle",
-				"type": "bool",
-				"label": "Enter Address Manually",
-				"text": "Opens a window on your desktop where you can type in your headset's IP address and port.",
-				"on_label": "Opening",
-				"off_label": "Open"
-			},
-			{
 				"name": "/settings/driver_quest_brightness/open_guide",
 				"control": "toggle",
 				"type": "bool",
@@ -285,38 +266,48 @@
 				"off_label": "Open"
 			},
 			{
+				"name": "/settings/driver_quest_brightness/enter_address",
+				"control": "toggle",
+				"type": "bool",
+				"label": "Enter Address Manually",
+				"text": "Opens a window on your desktop where you can type in your headset's IP address and port.",
+				"on_label": "Opening",
+				"off_label": "Open",
+				"advanced_only": true
+			},
+			{
 				"name": "/settings/driver_quest_brightness/auto_find",
 				"control": "toggle",
 				"type": "bool",
 				"label": "Follow Virtual Desktop",
 				"text": "If your headset's address changes, find it again using Virtual Desktop's connection.",
 				"on_label": "On",
-				"off_label": "Off"
+				"off_label": "Off",
+				"advanced_only": true
+			},
+			{
+				"name": "/settings/driver_quest_brightness/brightness",
+				"type": "int"
+			},
+			{
+				"name": "/settings/driver_quest_brightness/smooth_changes",
+				"type": "bool"
+			},
+			{
+				"name": "/settings/driver_quest_brightness/restore_on_exit",
+				"type": "bool"
 			},
 			{
 				"name": "/settings/driver_quest_brightness/reapply_seconds",
-				"control": "select",
-				"type": "int",
-				"label": "Check Brightness Every",
-				"text": "Your headset can go back to normal brightness after it sleeps, so this sets it again every so often.",
-				"options": [
-					{
-						"value": 5,
-						"label": "5 seconds"
-					},
-					{
-						"value": 15,
-						"label": "15 seconds"
-					},
-					{
-						"value": 30,
-						"label": "30 seconds"
-					},
-					{
-						"value": 60,
-						"label": "1 minute"
-					}
-				]
+				"type": "int"
+			},
+			{
+				"name": "/settings/driver_quest_brightness/night_display_kelvin",
+				"type": "int"
+			},
+			{
+				"name": "/settings/driver_quest_brightness/passthrough_noise_reduction",
+				"type": "int"
 			}
 		]
 	}

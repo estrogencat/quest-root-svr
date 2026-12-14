@@ -2,7 +2,6 @@
 	"driver_quest_brightness": {
 		"loadPriority": 100,
 		"control_brightness": true,
-		"status": 0,
 		"brightness": 100,
 		"restore_on_exit": true,
 		"headset_ip": "",
@@ -16,16 +15,13 @@
 		"smooth_changes": true,
 		"display_off_when_removed": true,
 		"report_wear_to_steamvr": true,
-		"fan_boost": false,
+		"fan_mode": -1,
 		"fan_speed": 100,
-		"fan_when_hot": false,
 		"night_display": false,
 		"night_display_kelvin": 2856,
 		"guardian_play_area": true,
 		"one_hand_one_controller": false,
 		"hand_models": false,
-		"headset_heat": 0,
-		"headset_temperature": 20,
 		"camera_passthrough": false,
 		"passthrough_noise_reduction": 60
 	}

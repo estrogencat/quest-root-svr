@@ -8,6 +8,7 @@
 #include "quest_camera.h"
 #include "util.h"
 #include "vd_hook.h"
+#include "vr_paths.h"
 
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -49,7 +50,6 @@ constexpr float kGamma = 2.2f;
 const float kMinGain = std::pow(0.01f, kGamma);  // slider bottom = 1. 0 would turn the screen off.
 
 namespace key {
-constexpr char status[] = "status";
 // not "enable": steamvr reads driver_<name>/enable to decide whether to load the driver at all
 constexpr char enable[] = "control_brightness";
 constexpr char brightness[] = "brightness";
@@ -66,16 +66,13 @@ constexpr char open_guide[] = "open_guide";
 constexpr char supported[] = "headset_supported";  // hidden, remembered between launches
 constexpr char off_when_removed[] = "display_off_when_removed";
 constexpr char tell_steamvr[] = "report_wear_to_steamvr";
-constexpr char fan_boost[] = "fan_boost";
+constexpr char fan_mode[] = "fan_mode";  // a FanMode
 constexpr char fan_speed[] = "fan_speed";  // percent, 40-100
-constexpr char fan_when_hot[] = "fan_when_hot";
 constexpr char guardian_sync[] = "guardian_play_area";
 constexpr char hand_controller[] = "one_hand_one_controller";
 constexpr char hand_models[] = "hand_models";
 constexpr char night_display[] = "night_display";
 constexpr char night_warmth[] = "night_display_kelvin";
-constexpr char heat[] = "headset_heat";                // filled in by the driver
-constexpr char temperature[] = "headset_temperature";  // filled in by the driver
 constexpr char passthrough[] = "camera_passthrough";
 constexpr char passthrough_factor[] = "passthrough_factor";      // hidden: 1 = full size, 2 = half
 constexpr char passthrough_top_factor[] = "passthrough_top_factor";  // hidden: same, for the upper cameras
@@ -86,30 +83,12 @@ constexpr char passthrough_rgbx[] = "passthrough_rgbx";  // hidden: older frame 
 constexpr char calibration[] = "camera_calibration";             // hidden, remembered between launches
 }  // namespace key
 
-// values match the status dropdown in settingsschema.vrsettings
-enum class Status : int {
-    Starting = 0,
-    Searching = 1,
-    Active = 2,
-    Off = 3,
-    NoAdb = 4,
-    NeedsPermission = 5,
-    CantReach = 6,
-    NotSetUp = 7,
-    NoWifi = 8,
-    WirelessFailed = 9,
-    NotFound = 10,
-    NoRoot = 11,
-    NotSupported = 12,
-};
+enum class Status { Starting, Searching, Active, Off, NoAdb, NeedsPermission, CantReach, NotSetUp, NoWifi, WirelessFailed, NotFound, NoRoot, NotSupported };
 
-// what the settings page shows for the headset's heat (headset_heat)
-enum class HeatLevel : int {
-    Unknown = 0,
-    Normal = 1,
-    SlowingDown = 2,
-    VeryHot = 3,
-};
+// values match the buttons in settingsschema.vrsettings
+enum FanMode { kFanOff = 0, kFanWhenHot = 1, kFanAlways = 2 };
+
+enum class HeatLevel { Unknown, Normal, SlowingDown, VeryHot };
 
 const char* HeatText(HeatLevel h) {
     switch (h) {
@@ -137,6 +116,49 @@ const char* StatusText(Status s) {
     case Status::NotSupported: return "this headset's display service isn't supported";
     }
     return "?";
+}
+
+// the same, short enough for the settings page
+const char* StatusLabel(Status s) {
+    switch (s) {
+    case Status::Starting: return "Starting up";
+    case Status::Searching: return "Searching";
+    case Status::Active:
+    case Status::Off: return "Connected";
+    case Status::NoAdb: return "ADB not installed";
+    case Status::NeedsPermission: return "Allow USB debugging";
+    case Status::CantReach: return "Can't reach headset";
+    case Status::NotSetUp: return "Not set up yet";
+    case Status::NoWifi: return "Headset not on Wi-Fi";
+    case Status::WirelessFailed: return "Wireless setup failed";
+    case Status::NotFound: return "Headset not found";
+    case Status::NoRoot: return "Root access needed";
+    case Status::NotSupported: return "Headset not supported";
+    }
+    return "";
+}
+
+// where steamvr keeps the values its own pages listen to. 0 looks right but gets refused
+constexpr PropertyContainerHandle_t kPagePaths = 6ull << 32;
+
+// text for a label on the settings page, which shows whatever is at that path
+bool ShowText(const char* path, const std::string& text) {
+    IVRPaths* paths = VRPaths();
+    if (!paths) return false;
+    PathWrite_t w{};
+    if (paths->StringToHandle(&w.ulPath, path) != TrackedProp_Success) return false;
+    w.writeType = PropertyWrite_Set;
+    w.unTag = k_unStringPropertyTag;
+    w.pvBuffer = const_cast<char*>(text.c_str());
+    w.unBufferSize = (uint32_t)text.size() + 1;
+    ETrackedPropertyError err = paths->WritePathBatch(kPagePaths, &w, 1);
+    if (err == TrackedProp_Success) err = w.eError;
+    static bool told = false;
+    if (err != TrackedProp_Success && !told) {
+        told = true;
+        Log("couldn't show text on the settings page (error %d)", (int)err);
+    }
+    return err == TrackedProp_Success;
 }
 
 // what the headset gets, 1-100
@@ -250,6 +272,13 @@ public:
 
         // older builds used this for the on/off toggle
         VRSettings()->RemoveKeyInSection(kSection, "enable");
+        // and these for what the page now shows as text
+        for (const char* k : {"status", "headset_heat", "headset_temperature"}) VRSettings()->RemoveKeyInSection(kSection, k);
+        // the fan had two toggles
+        if (GetInt(key::fan_mode, -1) < 0) {
+            VRSettings()->SetInt32(kSection, key::fan_mode, GetBool("fan_boost", false) ? kFanAlways : GetBool("fan_when_hot", false) ? kFanWhenHot : kFanOff);
+            for (const char* k : {"fan_boost", "fan_when_hot"}) VRSettings()->RemoveKeyInSection(kSection, k);
+        }
 
         cfg_ = ReadConfig();
         status_ = Status::Starting;
@@ -386,9 +415,10 @@ private:
         c.smooth = GetBool(key::smooth, true);
         c.off_when_removed = GetBool(key::off_when_removed, true);
         c.tell_steamvr = GetBool(key::tell_steamvr, true);
-        c.fan_boost = GetBool(key::fan_boost, false);
+        const int fan = GetInt(key::fan_mode, kFanOff);
+        c.fan_boost = fan == kFanAlways;
+        c.fan_when_hot = fan == kFanWhenHot;
         c.fan_speed = std::clamp(GetInt(key::fan_speed, 100), 40, 100);
-        c.fan_when_hot = GetBool(key::fan_when_hot, false);
         c.guardian_sync = GetBool(key::guardian_sync, true);
         c.night_display = GetBool(key::night_display, false);
         c.night_kelvin = std::clamp(GetInt(key::night_warmth, 2856), 2000, 5000);
@@ -532,22 +562,17 @@ private:
             cfg_.night_kelvin = night_kelvin_;
         }
 
-        int s;
+        std::string status, heat;
         {
             std::lock_guard<std::mutex> lk(m_);
-            s = (int)status_;
+            status = StatusLabel(status_);
+            if ((status_ == Status::Active || status_ == Status::Off) && heat_cpu_ > 0)
+                heat = std::to_string(heat_cpu_) + " \xC2\xB0" "C" + (heat_level_ == HeatLevel::SlowingDown ? ", slowing down" : heat_level_ == HeatLevel::VeryHot ? ", very hot" : "");
         }
-        if (GetInt(key::status, INT_MIN) != s) VRSettings()->SetInt32(kSection, key::status, s);
-
-        int heat, temp;
-        {
-            std::lock_guard<std::mutex> lk(m_);
-            bool live = status_ == Status::Active || status_ == Status::Off;
-            heat = live ? (int)heat_level_ : 0;
-            temp = live ? heat_cpu_ : 0;
-        }
-        if (GetInt(key::heat, INT_MIN) != heat) VRSettings()->SetInt32(kSection, key::heat, heat);
-        if (temp > 0 && GetInt(key::temperature, INT_MIN) != temp) VRSettings()->SetInt32(kSection, key::temperature, temp);
+        if (status != shown_status_ && ShowText("/driver_quest_brightness/status_text", status)) shown_status_ = status;
+        if (heat != shown_heat_ && ShowText("/driver_quest_brightness/heat_text", heat)) shown_heat_ = heat;
+        // the page's reset button clears this one
+        if (GetInt(key::fan_mode, -1) < 0) VRSettings()->SetInt32(kSection, key::fan_mode, kFanOff);
     }
 
     // the sensor flickers while the headset is being adjusted, so taking it off only counts
@@ -1656,6 +1681,7 @@ private:
     std::atomic<bool> stop_{false};
     Config cfg_;
     Status status_ = Status::Starting;
+    std::string shown_status_, shown_heat_;  // main thread only
     int want_percent_ = 100;
     bool supported_ = false;  // a rooted quest answered, so the slider can be shown
     bool saved_supported_ = false;
