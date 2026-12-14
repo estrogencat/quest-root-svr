@@ -145,13 +145,19 @@ Probe Adb::Check(const std::string& serial) {
 // while the screen is off for being taken off, this file holds the level to go back to
 static const char kScreenOffMarker[] = "/data/local/tmp/quest_screen_off";
 
-static std::string MarkerCmd(int to, int restore_to) {
-    // also reports which of the add-on's scripts are still running
-    const char* alive =
+static const char kScriptChecks[] =
         "; grep -q quest_brightness /proc/$(cat /data/local/tmp/quest_brightness.pid)/cmdline 2>/dev/null && echo WATCH_ALIVE"
         "; grep -q quest_fan /proc/$(cat /data/local/tmp/quest_fan.pid)/cmdline 2>/dev/null && echo FAN_ALIVE";
-    if (to > 0) return std::string("; rm -f ") + kScreenOffMarker + alive;
-    return "; echo " + std::to_string(std::clamp(restore_to, 1, 100)) + " > " + kScreenOffMarker + alive;
+
+bool Adb::CheckScripts(const std::string& serial) {
+    ProcResult r = RunRoot(serial, std::string("echo CONNECTED") + kScriptChecks, 8000);
+    NoteAlive(r.out);
+    return !r.timed_out && r.out.find("CONNECTED") != std::string::npos;
+}
+
+static std::string MarkerCmd(int to, int restore_to) {
+    if (to > 0) return std::string("; rm -f ") + kScreenOffMarker + kScriptChecks;
+    return "; echo " + std::to_string(std::clamp(restore_to, 1, 100)) + " > " + kScreenOffMarker + kScriptChecks;
 }
 
 void Adb::NoteAlive(const std::string& out) {
@@ -300,31 +306,52 @@ done
 )SH";
 static const char kFanPath[] = "/data/local/tmp/quest_fan_boost.sh";
 
-bool Adb::RunScript(const std::string& serial, const char* script, const std::string& remote) {
-    wchar_t dir[MAX_PATH];
-    if (!GetTempPathW(MAX_PATH, dir)) return false;
-    std::wstring local = std::wstring(dir) + Widen(remote.substr(remote.rfind('/') + 1));
-    HANDLE h = CreateFileW(local.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return false;
+bool Adb::PushScript(const std::string& serial, const std::string& text, const std::string& remote) {
+    wchar_t dir[MAX_PATH], local[MAX_PATH];
+    DWORD len = GetTempPathW(MAX_PATH, dir);
+    if (!len || len >= MAX_PATH || !GetTempFileNameW(dir, L"qrs", 0, local)) return false;
+    HANDLE h = CreateFileW(local, GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        DeleteFileW(local);
+        return false;
+    }
     DWORD wrote = 0;
-    BOOL ok = WriteFile(h, script, (DWORD)strlen(script), &wrote, nullptr);
+    BOOL ok = WriteFile(h, text.data(), (DWORD)text.size(), &wrote, nullptr);
     CloseHandle(h);
-    if (!ok) return false;
+    if (!ok || wrote != text.size()) {
+        DeleteFileW(local);
+        return false;
+    }
+    ProcResult r = Run("-s " + serial + " push \"" + Narrow(local) + "\" " + remote, 8000);
+    DeleteFileW(local);
+    return r.ran && !r.timed_out && r.exit_code == 0 && r.out.find("pushed") != std::string::npos;
+}
 
-    // pushed under another name and renamed, so a copy that's already running isn't disturbed
+bool Adb::RunScript(const std::string& serial, const char* script, const std::string& remote) {
+    // replace a running script only after the upload finishes
     std::string tmp = remote + ".new";
-    ProcResult r = Run("-s " + serial + " push \"" + Narrow(local) + "\" " + tmp, 8000);
-    DeleteFileW(local.c_str());
-    if (r.out.find("pushed") == std::string::npos) return false;
+    if (!PushScript(serial, script, tmp)) return false;
     // only the script goes in the background, cut off from adb's session, or adb waits for it
-    r = Run("-s " + serial + " shell \"su -c 'mv " + tmp + " " + remote + " || exit 1; nohup sh " + remote +
+    ProcResult r = Run("-s " + serial + " shell \"su -c 'mv " + tmp + " " + remote + " || exit 1; nohup sh " + remote +
                 " </dev/null >/dev/null 2>&1 &'\"",
             8000);
     return r.ran && !r.timed_out;
 }
 
-void Adb::KillScript(const std::string& serial, const std::string& pidfile) {
-    RunRoot(serial, "kill $(cat " + pidfile + ") 2>/dev/null; rm -f " + pidfile, 8000);
+void Adb::KillScript(const std::string& serial, const std::string& pidfile, const std::string& script) {
+    // pid files survive reboots. only stop the exact shell command RunScript started.
+    RunRoot(serial, "file=" + pidfile + "; script=" + script + R"SH(
+pid=$(cat "$file" 2>/dev/null)
+case "$pid" in
+  ''|0*|1|*[!0-9]*) ;;
+  *)
+    args=$(tr '\000' ' ' < "/proc/$pid/cmdline" 2>/dev/null)
+    case "$args" in
+      "sh $script "|"/system/bin/sh $script ") kill "$pid" 2>/dev/null ;;
+    esac ;;
+esac
+rm -f "$file"
+)SH", 8000);
 }
 
 // replaces any copy left running from before, so an updated script takes over
@@ -332,7 +359,7 @@ bool Adb::StartWatcher(const std::string& serial) {
     StopWatcher(serial);
     return RunScript(serial, kWatcherScript, kWatcherPath);
 }
-void Adb::StopWatcher(const std::string& serial) { KillScript(serial, "/data/local/tmp/quest_brightness.pid"); }
+void Adb::StopWatcher(const std::string& serial) { KillScript(serial, "/data/local/tmp/quest_brightness.pid", kWatcherPath); }
 // replaces any copy left running from before, so an updated script takes over
 static int FanPwm(int percent) { return (std::clamp(percent, 40, 100) * 255 + 50) / 100; }
 
@@ -438,7 +465,7 @@ void Adb::KeepFanBoost(const std::string& serial, int percent) {
     RunRoot(serial, "echo " + std::to_string(FanPwm(percent)) + " > /data/local/tmp/quest_fan.level",
         5000);
 }
-void Adb::StopFanBoost(const std::string& serial) { KillScript(serial, "/data/local/tmp/quest_fan.pid"); }
+void Adb::StopFanBoost(const std::string& serial) { KillScript(serial, "/data/local/tmp/quest_fan.pid", kFanPath); }
 
 std::string Adb::WifiIp(const std::string& serial) {
     ProcResult r = Run("-s " + serial + " shell ip -f inet addr show wlan0", 5000);
@@ -469,7 +496,7 @@ bool Adb::StartCamera(const std::string& serial, const std::wstring& local_binar
         return false;
     }
     char cmd[256];
-    snprintf(cmd, sizeof cmd, "chmod 755 %s; QCAM_KEY=%s nohup %s net %d %d %d %d >%s 2>&1 &", kCameraPath,
+    snprintf(cmd, sizeof cmd, "chmod 755 %s; QCAM_KEY=%s nohup %s net %d %d %d %d </dev/null >%s 2>&1 &", kCameraPath,
              view_key.c_str(), kCameraPath, factor, port, mask, top_factor, kCameraLog);
     r = Run("-s " + serial + " shell \"su -c '" + cmd + "'\"", 8000);
     if (!r.ran || r.timed_out) return false;
@@ -525,7 +552,7 @@ if [ "$want" != "$on" ]; then
   am force-stop $pkg
   cur=$(cat "$f" 2>/dev/null)
   [ -n "$cur" ] || cur='{}'
-  cur=$(echo "$cur" | sed -e 's/,"UseMultiModal":[a-z]*//' -e 's/"UseMultiModal":[a-z]*,\{0,1\}//')
+  cur=$(printf '%s\n' "$cur" | sed -e 's/,"UseMultiModal":[a-z]*//' -e 's/"UseMultiModal":[a-z]*,\{0,1\}//')
   if [ $want = 1 ]; then
     case "$cur" in '{}') cur='{"UseMultiModal":true}';; *) cur="${cur%\}},\"UseMultiModal\":true}";; esac
   fi
@@ -566,22 +593,8 @@ static const char kHandMeshPath[] = "/data/local/tmp/quest_handmesh.sh";
 
 ProcResult Adb::RunRootScript(const std::string& serial, const char* script, const std::string& remote,
                               const std::string& args, DWORD timeout_ms) {
-    ProcResult fail;
-    wchar_t dir[MAX_PATH];
-    if (!GetTempPathW(MAX_PATH, dir)) return fail;
-    std::wstring local = std::wstring(dir) + Widen(remote.substr(remote.rfind('/') + 1));
-    std::string text = std::string(kVdCommon) + script;
-    HANDLE h = CreateFileW(local.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return fail;
-    DWORD wrote = 0;
-    BOOL ok = WriteFile(h, text.data(), (DWORD)text.size(), &wrote, nullptr);
-    CloseHandle(h);
-    if (!ok) return fail;
-    ProcResult r = Run("-s " + serial + " push \"" + Narrow(local) + "\" " + remote, 8000);
-    DeleteFileW(local.c_str());
-    if (r.out.find("pushed") == std::string::npos) return fail;
-    r = Run("-s " + serial + " shell \"su -c 'sh " + remote + " " + args + "; rm -f " + remote + "'\"", timeout_ms);
-    return r;
+    if (!PushScript(serial, std::string(kVdCommon) + script, remote)) return {};
+    return Run("-s " + serial + " shell \"su -c 'sh " + remote + " " + args + "; rm -f " + remote + "'\"", timeout_ms);
 }
 
 bool Adb::Push(const std::string& serial, const std::wstring& local, const std::string& remote, const char* mode) {

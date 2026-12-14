@@ -24,7 +24,6 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstring>
-#include <map>
 #include <mutex>
 #include <utility>
 #include <optional>
@@ -32,6 +31,7 @@
 #include <string>
 #include <thread>
 #include <functional>
+#include <future>
 #include <vector>
 
 using namespace vr;
@@ -212,13 +212,13 @@ float GetGain() {
     return e == VRSettingsError_None ? g : 1.0f;
 }
 
-void OpenUrl(const wchar_t* url) {
+std::future<void> OpenUrl(const wchar_t* url) {
     std::wstring u = url;
-    std::thread([u] {
+    return std::async(std::launch::async, [u] {
         HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
         ShellExecuteW(nullptr, L"open", u.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
         if (SUCCEEDED(hr)) CoUninitialize();
-    }).detach();
+    });
 }
 
 struct Config {
@@ -335,13 +335,8 @@ public:
         wear_cancel_ = true;
         camera_.Close();
 
-        // steamvr gives drivers about 10 seconds to close before it gives up on them, so put the
-        // headset back to normal first, then wait for the threads only briefly
-        std::string camera_on;
-        {
-            std::lock_guard<std::mutex> lk(m_);
-            camera_on = camera_on_;
-        }
+        // finish brightness and fan work before reading its state or restoring the headset
+        if (worker_.joinable()) worker_.join();
         {
             std::atomic<bool> no_cancel{false};
             Adb adb(&no_cancel);
@@ -354,21 +349,20 @@ public:
                 // (with reset off, the watcher keeps running so the level survives refresh changes)
                 bool screen_off = sent_percent_ == 0;
                 if ((cfg_.restore_on_exit || screen_off) && !serial_.empty()) {
-                    int to = cfg_.restore_on_exit ? 100 : std::max(want_percent_, 1);
-                    if (cfg_.restore_on_exit && !watcher_for_.empty()) adb.StopWatcher(watcher_for_);
+                    bool reset = cfg_.restore_on_exit || !cfg_.enable;
+                    int to = reset ? 100 : std::max(want_percent_, 1);
+                    if (reset && !watcher_for_.empty()) adb.StopWatcher(watcher_for_);
                     if (sent_percent_ != to && adb.SetBrightness(serial_, to)) Log("set the headset back to %d%%", to);
                 }
-                if (!camera_on.empty()) adb.StopCamera(camera_on);
+                if (camera_thread_.joinable()) camera_thread_.join();
+                if (!camera_on_.empty()) adb.StopCamera(camera_on_);
             }
         }
 
-        auto give_up = Clock::now() + std::chrono::seconds(4);
-        auto done = [&] { return worker_done_ && wear_done_ && extras_done_ && camera_done_ && placeholder_done_ && view_done_; };
-        while (!done() && Clock::now() < give_up) Sleep(20);
-        bool all_done = done();
-        for (std::thread* t : {&worker_, &wear_thread_, &extras_thread_, &camera_thread_, &placeholder_thread_, &view_thread_})
-            if (t->joinable()) all_done ? t->join() : t->detach();
-        if (!all_done) Log("some background work was still busy, left it to finish");
+        // steamvr can unload this dll as soon as cleanup returns
+        for (std::thread* t : {&wear_thread_, &extras_thread_, &camera_thread_, &placeholder_thread_, &view_thread_})
+            if (t->joinable()) t->join();
+        if (guide_.valid()) guide_.wait();
         vdhook::Uninstall();
         dialog_.Close();
         VR_CLEANUP_SERVER_DRIVER_CONTEXT();
@@ -456,6 +450,7 @@ private:
                     want_apply_ = true;
                 if (c.hand_models != cfg_.hand_models) {
                     UpdateHandModels(c.hand_models);
+                    next_hand_check_ = now;
                     if (c.hand_models) vdhook::WatchDeviceAdded();
                 }
                 if (c.night_display != cfg_.night_display || c.night_kelvin != cfg_.night_kelvin ||
@@ -508,7 +503,8 @@ private:
             if (!guide_handled_) {
                 guide_handled_ = true;
                 guide_reset_after_ = now + std::chrono::milliseconds(1500);
-                OpenUrl(kGuideUrl);
+                if (!guide_.valid() || guide_.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
+                    guide_ = OpenUrl(kGuideUrl);
             } else if (now >= guide_reset_after_) {
                 VRSettings()->SetBool(kSection, key::open_guide, false);
             }
@@ -698,22 +694,24 @@ private:
 
     // the level to send right now
     int Target(const Config& cfg) {
-        if (!cfg.enable) return 100;
         std::lock_guard<std::mutex> lk(m_);
         if (cfg.off_when_removed && !worn_) return 0;
-        return want_percent_;
+        return cfg.enable ? want_percent_ : 100;
     }
 
     bool Send(Adb& adb, const std::string& serial, int pct, const Config& cfg) {
-        bool enable = cfg.enable;
+        // the watcher can wake a blank screen even if steamvr crashes
+        bool need_watcher = cfg.enable || pct == 0;
         int restore_to;
         {
             std::lock_guard<std::mutex> lk(m_);
-            restore_to = want_percent_;
+            restore_to = cfg.enable ? want_percent_ : 100;
         }
-        bool ok = cfg.smooth && serial == serial_ ? adb.FadeBrightness(serial, sent_percent_, pct, restore_to)
-                                                   : adb.SetBrightness(serial, pct, restore_to);
-        if (!ok) return false;
+        if (!cfg.enable && pct == 100 && sent_percent_ == 100 && serial == serial_) {
+            if (!adb.CheckScripts(serial)) return false;
+        } else if (cfg.smooth && serial == serial_) {
+            if (!adb.FadeBrightness(serial, sent_percent_, pct, restore_to)) return false;
+        } else if (!adb.SetBrightness(serial, pct, restore_to)) return false;
         if (pct != sent_percent_) Log("set brightness to %d%%", pct);
         sent_percent_ = pct;
 
@@ -724,12 +722,12 @@ private:
         }
         if (fan_for_ == serial && !adb.FanAlive()) fan_for_.clear();
 
-        if (enable && watcher_for_ != serial) {
+        if (need_watcher && watcher_for_ != serial) {
             if (adb.StartWatcher(serial)) {
                 watcher_for_ = serial;
                 Log("started the refresh rate watcher on the headset");
             }
-        } else if (!enable && !watcher_for_.empty()) {
+        } else if (!need_watcher && !watcher_for_.empty()) {
             adb.StopWatcher(watcher_for_);
             watcher_for_.clear();
         }
@@ -819,7 +817,6 @@ private:
             if (cfg.guardian_sync) SyncGuardian(adb, serial);
             SyncNightDisplay(adb, serial, cfg);
         }
-        extras_done_ = true;
     }
 
     // virtual desktop's hand + controller mode, and the hand models for its hand devices. both
@@ -853,7 +850,8 @@ private:
         CreateDirectoryW(mesh_dir.c_str(), nullptr);
         std::string why;
         if (handmodel::Build(mesh_dir, dir, &why)) {
-            UpdateHandModels(true);
+            std::lock_guard<std::mutex> lk(m_);
+            UpdateHandModels(cfg_.hand_models);
             Log("updated the hand models. restart steamvr for their fingers to move");
             return;
         }
@@ -863,7 +861,8 @@ private:
             Log("couldn't make the hand models: %s", why.c_str());
             return;
         }
-        UpdateHandModels(true);
+        std::lock_guard<std::mutex> lk(m_);
+        UpdateHandModels(cfg_.hand_models);
         Log("made hand models from your headset's hand shape. restart steamvr for their fingers to move");
     }
 
@@ -1017,40 +1016,7 @@ private:
     void ApplyHandModels(Clock::time_point now) {
         if (now < next_hand_check_) return;
         next_hand_check_ = now + std::chrono::seconds(2);
-        static const std::wstring dir = ResourcesDir() + L"\\rendermodels\\";
-        CVRPropertyHelpers* props = VRProperties();
-        bool on;
-        {
-            std::lock_guard<std::mutex> lk(m_);
-            on = cfg_.hand_models;
-        }
-        if (!on) {
-            // turned off: give vd its own models back
-            for (auto& [i, model] : hand_model_was_) {
-                PropertyContainerHandle_t h = props->TrackedDeviceToPropertyContainer(i);
-                if (h != k_ulInvalidPropertyContainer) props->SetStringProperty(h, Prop_RenderModelName_String, model.c_str());
-            }
-            if (!hand_model_was_.empty()) Log("gave virtual desktop's hands their own models back");
-            hand_model_was_.clear();
-            return;
-        }
-        for (TrackedDeviceIndex_t i = 1; i < k_unMaxTrackedDeviceCount; i++) {
-            PropertyContainerHandle_t h = props->TrackedDeviceToPropertyContainer(i);
-            if (h == k_ulInvalidPropertyContainer) continue;
-            ETrackedPropertyError e = TrackedProp_Success;
-            std::string serial = props->GetStringProperty(h, Prop_SerialNumber_String, &e);
-            if (e != TrackedProp_Success) continue;
-            const char* model = serial == "HANDL" ? "quest_hand_left" : serial == "HANDR" ? "quest_hand_right" : nullptr;
-            if (!model) continue;
-            std::wstring folder = dir + std::wstring(model, model + strlen(model));
-            if (GetFileAttributesW(folder.c_str()) == INVALID_FILE_ATTRIBUTES) continue;
-            std::string want = std::string("{quest_brightness}") + model;
-            std::string had = props->GetStringProperty(h, Prop_RenderModelName_String, &e);
-            if (had == want) continue;
-            if (!hand_model_was_.count(i)) hand_model_was_[i] = had;
-            props->SetStringProperty(h, Prop_RenderModelName_String, want.c_str());
-            Log("gave virtual desktop's %s hand a hand model", serial == "HANDL" ? "left" : "right");
-        }
+        vdhook::RefreshHandModels();
     }
 
     // checks a connected device, and sends the brightness if it works
@@ -1137,17 +1103,12 @@ private:
 
         adb_ready_at_ = Clock::now();
 
-        // nothing to undo while it's off and we never changed it
-        if (!cfg.enable && (sent_percent_ == 100 || sent_percent_ < 0) && !cfg.fan_boost && fan_for_.empty()) {
-            SetStatus(Status::Off);
-            return;
-        }
-
         // the quick path: the headset we used last time
         if (!serial_.empty() && Send(adb, serial_, Target(cfg), cfg)) {
             SetStatus(cfg.enable ? Status::Active : Status::Off);
             return;
         }
+        if (stop_) return;  // keep the script addresses for cleanup if adb was cancelled
         // lost it: its scripts may be gone by the time it's back
         watcher_for_.clear();
         fan_for_.clear();
@@ -1261,7 +1222,6 @@ private:
             if (do_find) find_running_ = false;
             next_poll = Clock::now() + std::chrono::seconds(cfg_.reapply_seconds);
         }
-        worker_done_ = true;
     }
 
     // follows the face sensor on whichever headset the worker is using
@@ -1287,7 +1247,6 @@ private:
                 wear_seen_ = true;
             }, &wear_cancel_);
         }
-        wear_done_ = true;
     }
 
     // ---- camera passthrough ----
@@ -1384,8 +1343,9 @@ private:
         camera_configured_ = true;
     }
 
-    static bool RecvAll(SOCKET s, char* buf, int n) {
+    bool RecvAll(SOCKET s, char* buf, int n) {
         while (n > 0) {
+            if (stop_) return false;
             int got = recv(s, buf, n, 0);
             if (got <= 0) return false;
             buf += got;
@@ -1402,13 +1362,31 @@ private:
         return key;
     }
 
-    static SOCKET ConnectTo(const std::string& host, int port) {
+    bool ConnectCamera(SOCKET s, const addrinfo& addr) {
+        u_long mode = 1;
+        if (ioctlsocket(s, FIONBIO, &mode)) return false;
+        if (connect(s, addr.ai_addr, (int)addr.ai_addrlen) != 0) {
+            if (WSAGetLastError() != WSAEWOULDBLOCK) return false;
+            auto deadline = Clock::now() + std::chrono::seconds(3);
+            for (;;) {
+                if (stop_ || Clock::now() >= deadline) return false;
+                WSAPOLLFD poll{s, POLLWRNORM, 0};
+                int ready = WSAPoll(&poll, 1, 100);
+                if (ready < 0 || (poll.revents & (POLLERR | POLLHUP | POLLNVAL))) return false;
+                if (poll.revents & POLLWRNORM) break;
+            }
+        }
+        mode = 0;
+        return ioctlsocket(s, FIONBIO, &mode) == 0;
+    }
+
+    SOCKET ConnectTo(const std::string& host, int port) {
         addrinfo hints{}, *res = nullptr;
         hints.ai_family = AF_INET;
         hints.ai_socktype = SOCK_STREAM;
         if (getaddrinfo(host.c_str(), std::to_string(port).c_str(), &hints, &res) != 0) return INVALID_SOCKET;
         SOCKET s = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
-        if (s != INVALID_SOCKET && connect(s, res->ai_addr, (int)res->ai_addrlen) != 0) {
+        if (s != INVALID_SOCKET && !ConnectCamera(s, *res)) {
             closesocket(s);
             s = INVALID_SOCKET;
         }
@@ -1471,7 +1449,6 @@ private:
             if (HeadAt((double)at / (double)freq, head)) camera_.PushView(head, zoom, at);
         }
         timeEndPeriod(1);
-        view_done_ = true;
     }
 
     static bool ParseAll(const std::string& json, CameraCal cal[QuestCamera::kCams]) {
@@ -1579,7 +1556,6 @@ private:
             if (now.QuadPart - last_real_frame_ < fq.QuadPart / 2) continue;
             camera_.PushPlaceholder(now.QuadPart);
         }
-        placeholder_done_ = true;
     }
 
     // runs the camera helper on the headset while steamvr wants the camera, and feeds frames to it
@@ -1666,7 +1642,7 @@ private:
             SOCKET s = INVALID_SOCKET;
             for (int i = 0; i < 3 && s == INVALID_SOCKET && !stop_; i++) {
                 s = ConnectTo(host, kCameraPort);
-                if (s == INVALID_SOCKET) Sleep(1000);
+                if (s == INVALID_SOCKET && !Wait(1000)) break;
             }
             if (s == INVALID_SOCKET) {
                 Log("couldn't connect to the camera helper");
@@ -1681,7 +1657,6 @@ private:
         }
 
         WSACleanup();  // the helper itself is stopped by Cleanup
-        camera_done_ = true;
     }
 
     static constexpr int kOffDelayMs = 1500;
@@ -1708,7 +1683,6 @@ private:
     // main thread only
     Clock::time_point next_tick_{};
     Clock::time_point next_hand_check_{};
-    std::map<TrackedDeviceIndex_t, std::string> hand_model_was_;  // vd's own models, for turning ours off
     bool vd_multimodal_set_ = false;  // off at start leaves vd's setting alone
     bool hand_models_tried_ = false;
     float last_gain_ = 1.0f;
@@ -1726,6 +1700,7 @@ private:
     std::string watcher_for_;  // the headset the watcher script runs on
     std::string fan_for_;      // the headset the fan boost runs on
     int sent_percent_ = -1;  // last level the headset accepted
+    std::future<void> guide_;
     std::thread worker_;
     std::thread wear_thread_;
 
@@ -1746,7 +1721,6 @@ private:
     int heat_seen_count_ = 0;                    // extras thread
     std::atomic<bool> hot_fan_{false};           // set by the extras thread, read by the worker
     bool extras_wake_ = false;                   // under m_
-    std::atomic<bool> extras_done_{false};
     // night display as last seen on the headset (extras thread; read by the main thread after night_pull_)
     std::atomic<bool> night_on_{false};
     std::atomic<int> night_kelvin_{2856};
@@ -1766,7 +1740,6 @@ private:
     struct {
         Clock::duration devices{}, connect{}, check{}, send{};
     } took_;  // worker thread
-    std::atomic<bool> worker_done_{false}, wear_done_{false}, camera_done_{false}, placeholder_done_{false}, view_done_{false};
     std::string camera_on_;  // where the camera helper is running, under m_
 };
 

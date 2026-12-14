@@ -51,7 +51,8 @@ public:
     bool SetBrightness(const std::string& serial, int percent, int restore_to = 100);
     // fades from one level to another in small steps, all on the headset
     bool FadeBrightness(const std::string& serial, int from, int to, int restore_to = 100);
-    // whether the watcher and fan boost scripts were still running at the last brightness call.
+    bool CheckScripts(const std::string& serial);
+    // whether the watcher and fan boost scripts were running at the last check or brightness call.
     // the headset restarting (a flat battery, say) ends them without adb noticing a thing
     bool WatcherAlive() const { return watcher_alive_; }
     bool FanAlive() const { return fan_alive_; }
@@ -112,8 +113,9 @@ public:
 private:
     ProcResult Run(const std::string& args, DWORD timeout_ms = 10000);
     ProcResult RunRoot(const std::string& serial, const std::string& cmd, DWORD timeout_ms);
+    bool PushScript(const std::string& serial, const std::string& text, const std::string& remote);
     bool RunScript(const std::string& serial, const char* script, const std::string& remote);
-    void KillScript(const std::string& serial, const std::string& pidfile);
+    void KillScript(const std::string& serial, const std::string& pidfile, const std::string& script);
     // pushes a script and runs it as root, waiting for it to finish
     ProcResult RunRootScript(const std::string& serial, const char* script, const std::string& remote,
                              const std::string& args, DWORD timeout_ms);

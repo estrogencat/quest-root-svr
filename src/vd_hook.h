@@ -23,6 +23,9 @@ void SetCamera(void* camera_component);
 // shows the model but not its moving fingers.
 void SetHandModels(const std::string& left, const std::string& right);
 
+// apply changes to hands that are already active
+void RefreshHandModels();
+
 // reads the finger pose virtual desktop sends for its hand devices and gives each of those devices
 // a two-axis input per hand model part (/input/hand_thumb1 ... /input/hand_little3), worked out
 // so the model's parts follow the hand (see handmodel::PoseInputs)

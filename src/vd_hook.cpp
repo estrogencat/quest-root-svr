@@ -37,23 +37,44 @@ using ActivateFn = vr::EVRInitError (*)(void* self, uint32_t object_id);
 constexpr int kActivateSlot = 0;  // ITrackedDeviceServerDriver::Activate
 void** g_hand_vt = nullptr;       // vd's hand device table we patched
 ActivateFn g_activate_original = nullptr;
-std::string g_hand_model[2];  // left, right
+struct HandModel {
+    std::string wanted, original, applied;
+    vr::PropertyContainerHandle_t container = vr::k_ulInvalidPropertyContainer;
+};
+std::mutex g_model_mutex;
+HandModel g_hands[2];
+
+// activation and later settings changes must share the same original model
+void ApplyHandModel(vr::PropertyContainerHandle_t h) {
+    if (h == vr::k_ulInvalidPropertyContainer) return;
+    auto props = vr::VRProperties();
+    vr::ETrackedPropertyError e = vr::TrackedProp_Success;
+    std::string serial = props->GetStringProperty(h, vr::Prop_SerialNumber_String, &e);
+    if (e != vr::TrackedProp_Success || (serial != "HANDL" && serial != "HANDR")) return;
+
+    std::lock_guard<std::mutex> lk(g_model_mutex);
+    auto& hand = g_hands[serial == "HANDL" ? 0 : 1];
+    if (hand.wanted.empty() && (hand.original.empty() || hand.container != h)) return;
+    auto current = props->GetStringProperty(h, vr::Prop_RenderModelName_String, &e);
+    if (e != vr::TrackedProp_Success || current.empty()) return;
+    if (hand.wanted.empty()) {
+        if (current == hand.applied &&
+            props->SetStringProperty(h, vr::Prop_RenderModelName_String, hand.original.c_str()) != vr::TrackedProp_Success)
+            return;
+        hand = {};
+    } else if (current != hand.wanted) {
+        if (props->SetStringProperty(h, vr::Prop_RenderModelName_String, hand.wanted.c_str()) != vr::TrackedProp_Success)
+            return;
+        hand.original = current;
+        hand.applied = hand.wanted;
+        hand.container = h;
+    }
+}
 
 vr::EVRInitError HookedActivate(void* self, uint32_t object_id) {
     vr::EVRInitError r = g_activate_original(self, object_id);
-    auto props = vr::VRProperties();
-    vr::PropertyContainerHandle_t h = props->TrackedDeviceToPropertyContainer(object_id);
-    vr::ETrackedPropertyError e = vr::TrackedProp_Success;
-    std::string serial = props->GetStringProperty(h, vr::Prop_SerialNumber_String, &e);
-    int side = serial == "HANDL" ? 0 : serial == "HANDR" ? 1 : -1;
-    if (side >= 0) {
-        std::string model;
-        {
-            std::lock_guard<std::mutex> lk(g_m);
-            model = g_hand_model[side];
-        }
-        if (!model.empty()) props->SetStringProperty(h, vr::Prop_RenderModelName_String, model.c_str());
-    }
+    if (r == vr::VRInitError_None)
+        ApplyHandModel(vr::VRProperties()->TrackedDeviceToPropertyContainer(object_id));
     return r;
 }
 
@@ -359,9 +380,19 @@ void WatchHandInput(const handmodel::Rig rigs[2]) {
 }
 
 void SetHandModels(const std::string& left, const std::string& right) {
-    std::lock_guard<std::mutex> lk(g_m);
-    g_hand_model[0] = left;
-    g_hand_model[1] = right;
+    std::lock_guard<std::mutex> lk(g_model_mutex);
+    g_hands[0].wanted = left;
+    g_hands[1].wanted = right;
+}
+
+void RefreshHandModels() {
+    {
+        std::lock_guard<std::mutex> lk(g_model_mutex);
+        if (g_hands[0].wanted.empty() && g_hands[1].wanted.empty() &&
+            g_hands[0].original.empty() && g_hands[1].original.empty()) return;
+    }
+    for (vr::TrackedDeviceIndex_t i = 1; i < vr::k_unMaxTrackedDeviceCount; i++)
+        ApplyHandModel(vr::VRProperties()->TrackedDeviceToPropertyContainer(i));
 }
 
 static bool HookedDeviceAdded(void* self, const char* serial, vr::ETrackedDeviceClass cls,
@@ -394,6 +425,10 @@ static void Restore(void** slot, void* original) {
 }
 
 void Uninstall() {
+    {
+        std::lock_guard<std::mutex> lk(g_model_mutex);
+        for (auto& hand : g_hands) hand = {};
+    }
     std::lock_guard<std::mutex> lk(g_m);
     g_camera = nullptr;
     // only if virtual desktop is still loaded; if it's gone, so is its table
