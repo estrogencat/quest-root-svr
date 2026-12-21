@@ -24,6 +24,40 @@
 #include <sys/un.h>
 #include <poll.h>
 #include <time.h>
+
+#include "../src/squeeze.h"
+#include <pthread.h>
+
+// one strip of one picture to pack
+struct pack_job {
+    const uint8_t* img;
+    int w, h;
+    uint8_t* out;
+    size_t len;
+};
+struct pack_part {
+    struct pack_job** jobs;
+    int n, step, first;
+};
+static void* pack_some(void* arg) {
+    struct pack_part* p = arg;
+    for (int i = p->first; i < p->n; i += p->step) p->jobs[i]->len = sq_pack(p->jobs[i]->img, p->jobs[i]->w, p->jobs[i]->h, p->jobs[i]->out);
+    return NULL;
+}
+// shares the strips between four threads, this one included
+static void pack_all(struct pack_job** jobs, int n) {
+    enum { kThreads = 4 };
+    pthread_t t[kThreads];
+    struct pack_part parts[kThreads];
+    int started[kThreads] = {0};
+    for (int i = 0; i < kThreads; i++) parts[i] = (struct pack_part){jobs, n, kThreads, i};
+    for (int i = 1; i < kThreads; i++) started[i] = !pthread_create(&t[i], NULL, pack_some, &parts[i]);
+    pack_some(&parts[0]);
+    for (int i = 1; i < kThreads; i++) {
+        if (started[i]) pthread_join(t[i], NULL);
+        else pack_some(&parts[i]);
+    }
+}
 #include <sys/wait.h>
 #include <errno.h>
 #include <signal.h>
@@ -412,7 +446,7 @@ static int do_inject(const char* name, const char* lib, int wait_s) {
 }
 
 int main(int argc, char** argv) {
-    // usage: qcam [stream|tcp|net|probe|diag|rate] [factor] [port] [camera mask] [top factor]
+    // usage: qcam [stream|tcp|net|probe|diag|rate] [factor] [port] [camera mask] [top factor] [pack]
     const char* mode = argc > 1 ? argv[1] : "stream";
     if (!strcmp(mode, "inject") && argc > 3) return do_inject(argv[2], argv[3], argc > 4 ? atoi(argv[4]) : 0);
     if (!strcmp(mode, "net") || !strcmp(mode, "tcp")) {
@@ -432,6 +466,8 @@ int main(int argc, char** argv) {
     // the top pair (cells 0 and 3) can go at a lower resolution, since they only fill the edges
     int top_factor = argc > 5 ? atoi(argv[5]) : factor;
     if (top_factor < 1) top_factor = 1;
+    // packed pictures take about half the wi-fi time. older viewers don't ask for them
+    int pack = argc > 6 && atoi(argv[6]) == 1;
     const char* name = "vendor.oculus.hardware.sensors@1.0-service";
     const char* sockname = "qcam-fds";  // abstract unix socket
 
@@ -673,6 +709,22 @@ int main(int argc, char** argv) {
         if (cell_len[c] > outlen) outlen = cell_len[c];
     }
     uint8_t* ds = malloc(outlen);
+    struct pack_job jobs[NC * SQ_STRIPS];
+    uint8_t* cell_ds[NC];
+    for (int c = 0; c < NC; c++) {
+        cell_ds[c] = pack ? malloc(cell_len[c]) : NULL;
+        for (int i = 0; i < SQ_STRIPS && pack; i++) {
+            struct pack_job* j = &jobs[c * SQ_STRIPS + i];
+            int w = STREAM_W / cell_factor[c], h = STREAM_H / cell_factor[c];
+            j->w = w;
+            j->h = sq_strip_rows(h, i);
+            j->img = cell_ds[c] + (size_t)sq_strip_top(h, i) * w;
+            j->out = malloc(sq_bound(j->w, j->h));
+        }
+    }
+    if (pack) fprintf(stderr, "packing pictures\n");
+    uint64_t raw_bytes = 0, sent_bytes = 0;
+    long sets_sent = 0;
     static uint64_t hash[MAX_FDS], last[MAX_FDS];
     int have_last[MAX_FDS];
     memset(have_last, 0, sizeof have_last);
@@ -777,18 +829,48 @@ int main(int argc, char** argv) {
                 for (int c = 0; c < NC; c++)
                     if (mask & (1 << c)) { ms = changed_ms[pick[c]]; break; }
                 uint8_t hdr[13];
-                memcpy(hdr, "QC4FRAME", 8);
+                memcpy(hdr, pack ? "QC5FRAME" : "QC4FRAME", 8);
                 hdr[8] = mask;
                 memcpy(hdr + 9, &ms, 4);
                 if (writeall(out_fd, hdr, 13)) goto client_gone;
+                if (pack) {
+                    int njobs = 0;
+                    struct pack_job* todo[NC * SQ_STRIPS];
+                    for (int c = 0; c < NC; c++) {
+                        if (!(mask & (1 << c))) continue;
+                        downsample(cam[pick[c]], cell_factor[c], cell_ds[c]);
+                        for (int i = 0; i < SQ_STRIPS; i++) todo[njobs++] = &jobs[c * SQ_STRIPS + i];
+                    }
+                    pack_all(todo, njobs);
+                }
                 for (int c = 0; c < NC; c++) {
                     if (!(mask & (1 << c))) continue;
-                    downsample(cam[pick[c]], cell_factor[c], ds);
-                    if (writeall(out_fd, ds, cell_len[c])) goto client_gone;
+                    if (pack) {
+                        // a size first, then each strip's size. the top bit marks a picture sent as
+                        // is, if packing didn't make it smaller
+                        uint32_t sizes[SQ_STRIPS + 1], total = 4 * SQ_STRIPS;
+                        for (int i = 0; i < SQ_STRIPS; i++) total += (uint32_t)(sizes[i + 1] = (uint32_t)jobs[c * SQ_STRIPS + i].len);
+                        int raw = total >= (uint32_t)cell_len[c];
+                        sizes[0] = raw ? (uint32_t)cell_len[c] | 0x80000000u : total;
+                        if (raw) {
+                            if (writeall(out_fd, sizes, 4) || writeall(out_fd, cell_ds[c], cell_len[c])) goto client_gone;
+                        } else {
+                            if (writeall(out_fd, sizes, sizeof sizes)) goto client_gone;
+                            for (int i = 0; i < SQ_STRIPS; i++)
+                                if (writeall(out_fd, jobs[c * SQ_STRIPS + i].out, jobs[c * SQ_STRIPS + i].len)) goto client_gone;
+                        }
+                        raw_bytes += cell_len[c];
+                        sent_bytes += 4 + (sizes[0] & 0x7fffffffu);
+                    } else {
+                        downsample(cam[pick[c]], cell_factor[c], ds);
+                        if (writeall(out_fd, ds, cell_len[c])) goto client_gone;
+                    }
                     sent[c] = pick[c];
                     sent_hash[c] = hash[pick[c]];
                 }
                 sent_ok = 1;
+                if (pack && ++sets_sent % 1500 == 0)
+                    fprintf(stderr, "pictures packed to %.0f%% of their size\n", 100.0 * sent_bytes / raw_bytes);
             }
         }
         if (out_fd == STDOUT_FILENO && getppid() == 1) return 0;  // exec-out: adb died

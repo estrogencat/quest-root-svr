@@ -28,6 +28,35 @@ public:
     static constexpr double kTry = 0.004, kFirst = -0.012;  // -12 to 52 ms. steamvr's positions can run late
     double delay = 0.036;                  // typical for a quest 2 through virtual desktop
 
+#ifdef QB_SMOOTH_TIMING
+    // ease corrections unless the same moment in the tracking history shifted with them
+    double ForPicture(double gap) {
+        const double change = delay - applied_;
+        if (gap <= 0 || gap >= 0.1 || std::fabs(change) <= kTry) return applied_ = delay;
+        if (now_.ok && before_.ok && std::fabs(gap - Clock::kFrame) < 0.0015) {
+            auto sample = [&](double when, int i, int j) {
+                const double x = std::clamp((when - kFirst) / kTry, 0.0, double(kTries - 1));
+                const int t = std::min((int)x, kTries - 2);
+                return now_.head[t][i][j] * (1 - (x - t)) + now_.head[t + 1][i][j] * (x - t);
+            };
+            double motion = 0, residual = 0;
+            for (int i = 0; i < 3; i++)
+                for (int j = 0; j < 4; j++) {
+                    const double shift = sample(applied_, i, j) - sample(delay, i, j);
+                    motion += shift * shift;
+                    for (int t : {1, 3, 5}) {
+                        const double revised = sample(kFirst + t * kTry + gap, i, j);
+                        const double error = revised - before_.head[t][i][j] - shift;
+                        residual += error * error;
+                    }
+                }
+            if (motion < 0.0002 * 0.0002 || residual < 3 * 0.25 * 0.25 * motion) return applied_ = delay;
+        }
+        applied_ += std::clamp(change, -kTry, kTry);
+        return applied_;
+    }
+#endif
+
     // the untouched lower pictures. the cleaned ones won't do: they're lined up by this very delay,
     // so they'd agree with whatever it was
     void Keep(const uint8_t* left, const uint8_t* right, const int factor[4]) {
@@ -46,6 +75,9 @@ public:
     }
 
     void Learn(const DepthFinder& d, const CameraCal cal[4], const int factor[4]) {
+#ifdef QB_TRANSLATION_TIMING
+        if (!now_.ok || !before_.ok) ResetSlide();
+#endif
         if (!now_.ok || !before_.ok) return;
         double miss[kTries], mean = 0;
         float spread = 0;
@@ -55,7 +87,19 @@ public:
             // how much the tries differ in how far the view turns
             spread = std::max({spread, Len(was[0].Dir({0, 0, -1}) - was[t].Dir({0, 0, -1})), Len(was[0].Dir({0, 1, 0}) - was[t].Dir({0, 1, 0}))});
         }
+#ifdef QB_TRANSLATION_TIMING
+        const bool slide = spread < 0.006f;
+        if (!slide || age_ >= 75) ResetSlide();
+        if (slide) {
+            ++age_;
+            // near a reversal, timing changes the predicted shift more than a depth error does
+            const Vec a = was[0].Point({}), b = was[kTries - 1].Point({});
+            const float change = Len(a - b);
+            if (change < 0.002f || Len(a + b) > 4 * change) return;
+        }
+#else
         if (spread < 0.006f) return;  // a steady head looks the same with any delay
+#endif
         for (int t = 0; t < kTries; t++) {
             double sum = 0;
             int cnt = 0;
@@ -74,6 +118,17 @@ public:
         const double weight = std::min(spread * 50, 2.0f);
         const auto [low, high] = std::minmax_element(miss, miss + kTries);
         const double range = *high - *low;
+#ifdef QB_TRANSLATION_TIMING
+        if (slide) {
+            // keep the weaker evidence separate from turns
+            for (int t = 0; t < kTries; t++)
+                slide_[t] = 0.96 * slide_[t] + (miss[t] - mean) / (0.1 + range);
+            double want;
+            if (++samples_ >= 10 && Best(slide_, &want) && At(slide_, delay) - At(slide_, want) > 0.02)
+                delay += std::clamp(0.15 * (want - delay), -0.001, 0.001);
+            return;
+        }
+#endif
         for (int t = 0; t < kTries; t++) {
             score_[t] = score_[t] * 0.997 + (miss[t] - mean) * weight;
             // evened out, so one fast turn doesn't outvote the slower ones after it
@@ -94,7 +149,21 @@ public:
         }
     }
 
+#ifdef QB_TRANSLATION_TIMING
+    void ResetSlide() {
+        std::fill_n(slide_, kTries, 0.0);
+        samples_ = age_ = 0;
+    }
+#endif
+
 private:
+#ifdef QB_SMOOTH_TIMING
+    double applied_ = 0.036;
+#endif
+#ifdef QB_TRANSLATION_TIMING
+    double slide_[kTries]{};
+    int samples_ = 0, age_ = 0;
+#endif
     struct Heads {
         double head[kTries][3][4]{};
         bool ok = false;

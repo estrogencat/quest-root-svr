@@ -2,6 +2,7 @@
 
 #include "util.h"
 #include "vr_paths.h"
+#include "pacing.h"
 
 #include <algorithm>
 #include <cmath>
@@ -441,7 +442,9 @@ void QuestCamera::PushView(const double head[3][4], double zoom, int64_t ticks) 
     v.eye_h = kEyeH;
     v.yuyv = yuyv_;
     PropertyContainerHandle_t block;
+    QB_START(acquire);
     v.out = Acquire(&block);
+    QB_TRACE("acquire", acquire, v.out != nullptr);
     if (!v.out) return;
     // a swapped dll has nothing until its first pictures. the block has to go back either way
     if (!nr_render_(nr_, &v)) memset(v.out, yuyv_ ? 0x80 : 0x40, FrameBytes());
@@ -485,6 +488,7 @@ void QuestCamera::PushPlaceholder(int64_t ticks) {
         std::fill((uint16_t*)out, (uint16_t*)out + (size_t)kEyeW * 2 * kEyeH, (uint16_t)0x8040);
     else
         std::fill((uint32_t*)out, (uint32_t*)out + (size_t)kEyeW * 2 * kEyeH, 0xff404040u);
+    QB_TRACE("placeholder");
     Submit(block, ticks);
 }
 
@@ -511,9 +515,12 @@ void QuestCamera::Submit(PropertyContainerHandle_t block, int64_t capture_ticks)
     set(w[3], h_ticks_, &ticks, sizeof ticks, k_unUint64PropertyTag);
     set(w[4], h_rate_, &rate, sizeof rate, k_unDoublePropertyTag);
     set(w[5], h_elapsed_, &elapsed, sizeof elapsed, k_unDoublePropertyTag);
-    VRPaths()->WritePathBatch(block, w, 6);
-    VRBlockQueue()->ReleaseWriteOnlyBlock(queue_, block);
+    QB_START(submit);
+    [[maybe_unused]] auto paths = VRPaths()->WritePathBatch(block, w, 6);
+    [[maybe_unused]] auto release = VRBlockQueue()->ReleaseWriteOnlyBlock(queue_, block);
+    QB_TRACE("submit", submit, mono, paths, release);
     if (auto cb = sink_.load()) cb->OnCameraVideoSinkCallback();
+    QB_TRACE("returned", submit);
 }
 
 bool QuestCamera::GetCameraFrameDimensions(ECameraVideoStreamFormat, uint32_t* w, uint32_t* h) {

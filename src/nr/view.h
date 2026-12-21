@@ -8,6 +8,9 @@
 
 // everything needed to draw from one round of pictures
 struct Shot {
+#ifdef QB_PACING
+    double picture;
+#endif
     std::vector<uint8_t> pic[4];
     int factor[4];
     CameraCal cal[4];

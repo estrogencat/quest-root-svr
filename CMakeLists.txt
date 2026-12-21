@@ -27,6 +27,45 @@ add_library(passthrough_nr SHARED src/nr/nr.cpp)
 target_compile_definitions(passthrough_nr PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_compile_options(passthrough_nr PRIVATE /W4 /utf-8 /permissive- /O2)
 
+option(QB_PLANES "Fit local planes to stable passthrough points (experimental)" OFF)
+option(QB_WORLD_PLANES "Keep passthrough planes fixed in the room (experimental)" OFF)
+if(QB_WORLD_PLANES)
+    target_compile_definitions(passthrough_nr PRIVATE QB_PLANES QB_WORLD_PLANES)
+elseif(QB_PLANES)
+    target_compile_definitions(passthrough_nr PRIVATE QB_PLANES)
+endif()
+
+option(QB_DEPTH_EDGES "Preserve depth changes around furniture (experimental)" OFF)
+if(QB_DEPTH_EDGES)
+    target_compile_definitions(passthrough_nr PRIVATE QB_DEPTH_EDGES)
+endif()
+
+option(QB_TRANSLATION_TIMING "Estimate camera timing when leaning (experimental)" OFF)
+if(QB_TRANSLATION_TIMING)
+    target_compile_definitions(passthrough_nr PRIVATE QB_TRANSLATION_TIMING)
+endif()
+
+option(QB_SMOOTH_TIMING "Ease sudden passthrough timing corrections (experimental)" OFF)
+if(QB_SMOOTH_TIMING)
+    target_compile_definitions(passthrough_nr PRIVATE QB_SMOOTH_TIMING)
+endif()
+
+option(QB_DEFER_REDRAW "Let incoming pictures finish before extra redraws" OFF)
+if(QB_DEFER_REDRAW)
+    target_compile_definitions(driver_quest_brightness PRIVATE QB_DEFER_REDRAW)
+endif()
+
+option(QB_VIEW_BUFFER "Even out fresh picture delivery (experimental)" OFF)
+if(QB_VIEW_BUFFER)
+    target_compile_definitions(driver_quest_brightness PRIVATE QB_VIEW_BUFFER)
+endif()
+
+option(QB_PACING "Collect local passthrough timings" OFF)
+if(QB_PACING)
+    target_compile_definitions(driver_quest_brightness PRIVATE QB_PACING)
+    target_compile_definitions(passthrough_nr PRIVATE QB_PACING)
+endif()
+
 # drop the dlls straight into the driver folder steamvr loads
 set(OUT_DIR ${CMAKE_SOURCE_DIR}/quest_brightness/bin/win64)
 set_target_properties(driver_quest_brightness passthrough_nr PROPERTIES

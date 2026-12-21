@@ -10,6 +10,7 @@
 #include "surface.h"
 #include "timing.h"
 #include "view.h"
+#include "../pacing.h"
 
 #include <algorithm>
 #include <array>
@@ -438,15 +439,29 @@ __declspec(dllexport) void* nr_create(void (*log)(const char*)) {
 
 __declspec(dllexport) void nr_process(void* p, const NrFrame* fr) {
     Nr& nr = *(Nr*)p;
+    QB_START(begin);
     nr.Finish();
+    QB_TRACE("wait_depth", begin, fr->taken);
     NrFrame work = *fr;
     const double taken = nr.clock.Steady(fr->taken);
     double head[3][4];
     nr.timing.Ask([&](double delay, double h[3][4]) { return fr->head_at && fr->head_at(taken - delay, h); });
-    const bool known = fr->count == 4 && fr->head_at && fr->head_at(taken - nr.timing.delay, head);
+#ifdef QB_SMOOTH_TIMING
+    const double gap = taken - nr.last_taken;
+    const double delay = nr.timing.ForPicture(nr.have_depth ? gap : 0);
+    QB_TRACE("timing", nr.timing.delay, delay);
+#else
+    const double delay = nr.timing.delay;
+#endif
+    const bool known = fr->count == 4 && fr->head_at && fr->head_at(taken - delay, head);
+    QB_START(clean);
     Process(nr, work, known && nr.have_depth ? head : nullptr);
+    QB_TRACE("clean", clean, begin, taken, delay, known);
     if (known) {
         auto shot = std::make_shared<Shot>();
+#ifdef QB_PACING
+        shot->picture = fr->taken;
+#endif
         for (int c = 0; c < 4; c++) {
             const NrCamera& in = fr->cams[c];
             const size_t n = (size_t)(kW / in.factor) * (kH / in.factor);
@@ -460,18 +475,25 @@ __declspec(dllexport) void nr_process(void* p, const NrFrame* fr) {
         // after a jump (tracking lost, or a long pause) the old distances mean nothing
         const bool keep = nr.have_depth && Len(was.Point({0, 0, 0})) < 0.3f;
         const bool learn = keep && taken - nr.last_taken < 0.1;
+#ifdef QB_TRANSLATION_TIMING
+        if (!learn) nr.timing.ResetSlide();
+#endif
         nr.last_taken = taken;
         nr.timing.Keep(fr->cams[1].in, fr->cams[2].in, shot->factor);
 
         // works out the distances from the pictures as they are, before they're made crisper
-        auto distances = [&nr, was, keep, learn, pics = std::array<std::vector<uint8_t>, 4>{shot->pic[0], shot->pic[1], shot->pic[2], shot->pic[3]},
+        auto distances = [&nr, shot, was, keep, learn, pics = std::array<std::vector<uint8_t>, 4>{shot->pic[0], shot->pic[1], shot->pic[2], shot->pic[3]},
                           factor = std::array<int, 4>{shot->factor[0], shot->factor[1], shot->factor[2], shot->factor[3]},
                           cal = std::array<CameraCal, 4>{shot->cal[0], shot->cal[1], shot->cal[2], shot->cal[3]}] {
+            QB_START(depth);
             const auto start = std::chrono::steady_clock::now();
             const uint8_t* imgs[4] = {pics[0].data(), pics[1].data(), pics[2].data(), pics[3].data()};
             nr.depth.Update(imgs, factor.data(), cal.data(), keep ? &was : nullptr, [](int n, auto fn) { Spread(n, fn); });
-            nr.surface.Update(nr.depth.map, keep ? &was : nullptr);
+            QB_START(surface);
+            nr.surface.Update(nr.depth, learn ? &was : nullptr, shot->scene.map);
+            QB_START(learn_start);
             if (learn) nr.timing.Learn(nr.depth, cal.data(), factor.data());
+            QB_TRACE("depth", depth, shot->picture, surface, learn_start, keep);
             nr.depth_ms += 0.05 * (std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count() - nr.depth_ms);
         };
         // the room hardly changes between two pictures, so this one's shown on the last surface right
@@ -485,6 +507,7 @@ __declspec(dllexport) void nr_process(void* p, const NrFrame* fr) {
         {
             std::lock_guard<std::mutex> lk(nr.shot_m);
             nr.shot = shot;
+            QB_TRACE("publish", begin, shot->picture);
         }
         if (keep) nr.later = std::thread(std::move(distances));
     } else {
@@ -503,7 +526,7 @@ __declspec(dllexport) void nr_process(void* p, const NrFrame* fr) {
         }
         nr.Log("passthrough: grain %.1f %.1f %.1f %.1f, moving %.0f%%, room about %.1f m away, distances %.1f ms, drawing %.1f ms, pictures %.0f ms old on arrival",
                nr.cams[0].grain, nr.cams[1].grain, nr.cams[2].grain, nr.cams[3].grain, nr.moving_share * 100,
-               1 / inv[inv.size() / 2], nr.depth_ms, draw, nr.timing.delay * 1000);
+               1 / inv[inv.size() / 2], nr.depth_ms, draw, delay * 1000);
     }
 }
 
@@ -514,11 +537,16 @@ __declspec(dllexport) bool nr_render(void* p, const NrView* view) {
         std::lock_guard<std::mutex> lk(nr.shot_m);
         shot = nr.shot;
     }
-    if (!shot) return false;
+    if (!shot) {
+        QB_TRACE("empty");
+        return false;
+    }
+    QB_START(draw);
     auto t0 = std::chrono::steady_clock::now();
     Drawer(*shot, *view).Draw([](int n, auto fn) { Spread(n, fn); });
     double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     std::lock_guard<std::mutex> lk(nr.shot_m);
+    QB_TRACE("draw", draw, shot->picture);
     nr.draw_ms += 0.05 * (ms - nr.draw_ms);
     return true;
 }

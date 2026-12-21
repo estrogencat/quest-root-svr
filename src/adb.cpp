@@ -496,7 +496,7 @@ bool Adb::StartCamera(const std::string& serial, const std::wstring& local_binar
         return false;
     }
     char cmd[256];
-    snprintf(cmd, sizeof cmd, "chmod 755 %s; QCAM_KEY=%s nohup %s net %d %d %d %d </dev/null >%s 2>&1 &", kCameraPath,
+    snprintf(cmd, sizeof cmd, "chmod 755 %s; QCAM_KEY=%s nohup %s net %d %d %d %d 1 </dev/null >%s 2>&1 &", kCameraPath,
              view_key.c_str(), kCameraPath, factor, port, mask, top_factor, kCameraLog);
     r = Run("-s " + serial + " shell \"su -c '" + cmd + "'\"", 8000);
     if (!r.ran || r.timed_out) return false;

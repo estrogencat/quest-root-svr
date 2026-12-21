@@ -37,6 +37,9 @@ public:
     static constexpr int kHalfW = 320, kHalfH = 240;
 
     DepthMap map;
+    // only freshly scored stereo matches can confirm an anchor
+    std::vector<float> measured = std::vector<float>(kN);
+    std::vector<uint8_t> fresh = std::vector<uint8_t>(kN);
     Scene scene;                    // it, made ready for following rays into
     std::array<std::vector<uint8_t>, 4> half, half_before;  // half-size pictures, and the last ones
     double gain[4] = {1, 1, 1, 1};  // evens out the cameras' brightness
@@ -65,8 +68,10 @@ public:
         means_.resize((size_t)kN * 4, -1);
         constexpr int kTasks = 24;
         run(kTasks, [&](int t) {
-            for (int n = t; n < kN; n += kTasks)
-                if (!was_from_now || n % kW % 2 + n / kW % 2 * 2 == turn_ % 4 || Changed(n, before)) Score(n, was_from_now ? &before : nullptr);
+            for (int n = t; n < kN; n += kTasks) {
+                fresh[n] = !was_from_now || n % kW % 2 + n / kW % 2 * 2 == turn_ % 4 || Changed(n, before);
+                if (fresh[n]) Score(n, was_from_now ? &before : nullptr);
+            }
         });
         Smooth(run);
 
@@ -81,6 +86,7 @@ public:
                 if (d > 1e-6f) off = std::clamp((s[b - 1] - s[b + 1]) / (2 * d), -0.5f, 0.5f);
             }
             found[n] = kInv0 + (b + off) * kInvStep;
+            measured[n] = fresh[n] && !blind_[n] && cost_[(size_t)n * kLevels + b] < 0.42f ? found[n] : 0;
         }
         // drop lone spots: the middle value of each 3x3
         std::vector<float> calm = found;

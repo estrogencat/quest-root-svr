@@ -12,6 +12,9 @@
 
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include "pacing.h"
+#include "view_pacing.h"
+#include "squeeze.h"
 
 #include <openvr_driver.h>
 #include <shellapi.h>
@@ -1420,6 +1423,9 @@ private:
         const int64_t freq = fq.QuadPart;
         timeBeginPeriod(1);
         int64_t next = 0;
+#ifdef QB_DEFER_REDRAW
+        bool extra = false;
+#endif
         while (!stop_) {
             QueryPerformanceCounter(&now);
             if (!passthrough_on_ || !camera_.Ready() || !camera_.Wanted() || now.QuadPart - last_real_frame_ > freq / 2) {
@@ -1432,10 +1438,35 @@ private:
                 if (now.QuadPart < next)
                     view_cv_.wait_for(lk, std::chrono::milliseconds(std::max<int64_t>(1, (next - now.QuadPart) * 1000 / freq)),
                                       [&] { return new_picture_; });
+#ifdef QB_DEFER_REDRAW
+                QueryPerformanceCounter(&now);
+                if (extra && !new_picture_ && now.QuadPart >= next && publishing_view_) {
+                    QB_START(defer);
+                    view_cv_.wait_for(lk, std::chrono::milliseconds(view_pacing::kGraceMs),
+                                      [&] { return new_picture_; });
+                    QB_TRACE("defer", defer, new_picture_);
+                }
+#endif
+#ifdef QB_VIEW_BUFFER
+                if (new_picture_) {
+                    QueryPerformanceCounter(&now);
+                    auto remaining = view_due_ - now.QuadPart;
+                    if (remaining > 0) {
+                        QB_START(hold);
+                        auto due = view_due_;
+                        view_cv_.wait_for(lk, std::chrono::duration<double>(double(remaining) / freq),
+                                          [&] { return view_due_ != due; });
+                        QB_TRACE("hold", hold, double(remaining) / freq);
+                    }
+                }
+#endif
                 fresh = std::exchange(new_picture_, false);
             }
             QueryPerformanceCounter(&now);
             if (!fresh && now.QuadPart < next) continue;
+#ifdef QB_DEFER_REDRAW
+            extra = !fresh;
+#endif
             // the second time, leave some slack for a picture that's a bit late
             next = now.QuadPart + freq * (fresh ? 20 : 27) / 1000;
             double zoom;
@@ -1446,7 +1477,9 @@ private:
             // a hair ago, so the position is known rather than guessed
             int64_t at = now.QuadPart - freq * 3 / 1000;
             double head[3][4];
+            QB_TRACE("wake", fresh, double(at) / freq);
             if (HeadAt((double)at / (double)freq, head)) camera_.PushView(head, zoom, at);
+            else QB_TRACE("no_pose");
         }
         timeEndPeriod(1);
     }
@@ -1458,11 +1491,42 @@ private:
     }
 
     // reads frames from the helper and hands them to steamvr, until it's no longer wanted
+    // one picture sent as strips packed on their own (see squeeze.h), unpacked side by side
+    bool ReceivePacked(SOCKET s, uint8_t* img, int w, int h, std::vector<uint8_t>& buf) {
+        uint32_t total;
+        if (!RecvAll(s, (char*)&total, 4)) return false;
+        if (total & 0x80000000u) return (total & 0x7fffffffu) == (uint32_t)(w * h) && RecvAll(s, (char*)img, w * h);
+        if (total < 4 * SQ_STRIPS || total > sq_bound(w, h) + 4 * SQ_STRIPS) return false;
+        buf.resize(total);
+        if (!RecvAll(s, (char*)buf.data(), (int)total)) return false;
+        uint32_t sizes[SQ_STRIPS];
+        memcpy(sizes, buf.data(), sizeof sizes);
+        size_t at = sizeof sizes;
+        const uint8_t* starts[SQ_STRIPS];
+        for (int i = 0; i < SQ_STRIPS; i++) {
+            if (sizes[i] > total - at) return false;
+            starts[i] = buf.data() + at;
+            at += sizes[i];
+        }
+        std::atomic<bool> ok{true};
+        auto strip = [&](int i) {
+            if (!sq_unpack(starts[i], sizes[i], img + (size_t)sq_strip_top(h, i) * w, w, sq_strip_rows(h, i))) ok = false;
+        };
+        std::thread others[SQ_STRIPS - 1];
+        for (int i = 1; i < SQ_STRIPS; i++) others[i - 1] = std::thread(strip, i);
+        strip(0);
+        for (auto& t : others) t.join();
+        return ok;
+    }
+
     void ReceiveFrames(SOCKET s, int factor, int top_factor) {
         int factors[4];
         for (int c = 0; c < 4; c++) factors[c] = (c == 0 || c == 3) ? top_factor : factor;
         std::vector<uint8_t> cells[4];
         bool have[4] = {}, fresh[4] = {};
+#ifdef QB_PACING
+        int64_t stamps[4] = {};
+#endif
         LARGE_INTEGER fq;
         QueryPerformanceFrequency(&fq);
         const int64_t freq = fq.QuadPart;
@@ -1470,9 +1534,13 @@ private:
         int noff = 0, ioff = 0;
         uint32_t last32 = 0;
         int64_t wraps = 0, set_stamp = 0;
+#ifdef QB_VIEW_BUFFER
+        view_pacing::Buffer buffer;
+#endif
         bool first = true;
         int frames = 0;
-        static const char kMagic[] = "QC4FRAME";
+        static const char kMagic[] = "QC4FRAME";  // QC5FRAME has packed pictures
+        std::vector<uint8_t> packed;
 
         // one picture per round of camera frames. the cameras take their pictures together, but
         // they can arrive a few ms apart; mixing a new frame from one with an old one from another
@@ -1487,12 +1555,27 @@ private:
             int64_t best = offsets[0];
             for (int i = 1; i < noff; i++) best = std::min(best, offsets[i]);
             const uint8_t* pics[4] = {cells[0].data(), cells[1].data(), cells[2].data(), cells[3].data()};
+#ifdef QB_PACING
+            int mask = 0;
+            for (int c = 0; c < 4; c++) if (fresh[c]) mask |= 1 << c;
+            auto stamp = [&](int c) { return double(stamps[c] + best) / double(freq); };
+            QB_TRACE("set", mask, stamp(0), stamp(1), stamp(2), stamp(3));
+#endif
+#ifdef QB_DEFER_REDRAW
+            publishing_view_ = true;
+#endif
             camera_.PushFrame(pics, factors, size / 100.0, set_stamp + best, &Provider::HeadAt, nr);
             LARGE_INTEGER now;
             QueryPerformanceCounter(&now);
             last_real_frame_ = now.QuadPart;
             {
                 std::lock_guard<std::mutex> lk(view_m_);
+#ifdef QB_DEFER_REDRAW
+                publishing_view_ = false;
+#endif
+#ifdef QB_VIEW_BUFFER
+                view_due_ = buffer.Due(now.QuadPart, set_stamp, freq);
+#endif
                 new_picture_ = true;
             }
             view_cv_.notify_one();
@@ -1503,11 +1586,13 @@ private:
         while (!stop_ && passthrough_on_ && camera_.Wanted()) {
             char hdr[13];
             if (!RecvAll(s, hdr, 8)) return;
-            while (memcmp(hdr, kMagic, 8) != 0) {  // resync
+            auto known = [&] { return memcmp(hdr, kMagic, 2) == 0 && (hdr[2] == '4' || hdr[2] == '5') && memcmp(hdr + 3, kMagic + 3, 5) == 0; };
+            while (!known()) {  // resync
                 memmove(hdr, hdr + 1, 7);
                 if (!RecvAll(s, hdr + 7, 1)) return;
             }
             if (!RecvAll(s, hdr + 8, 5)) return;
+            const bool is_packed = hdr[2] == '5';
             uint8_t mask = (uint8_t)hdr[8];
             uint32_t stamp32;
             memcpy(&stamp32, hdr + 9, 4);
@@ -1519,6 +1604,7 @@ private:
             int64_t stamp_ticks = (int64_t)(((double)wraps + stamp32) / 1000.0 * (double)freq);
             LARGE_INTEGER now;
             QueryPerformanceCounter(&now);
+            QB_TRACE("header", mask, double(stamp_ticks) / freq);
             offsets[ioff] = now.QuadPart - stamp_ticks;
             ioff = (ioff + 1) % 150;
             if (noff < 150) noff++;
@@ -1536,7 +1622,13 @@ private:
                 if (!(mask & (1 << c))) continue;
                 int n = (QuestCamera::kRawW / factors[c]) * (QuestCamera::kRawH / factors[c]);
                 cells[c].resize((size_t)n);
-                if (!RecvAll(s, (char*)cells[c].data(), n)) return;
+                if (is_packed) {
+                    if (!ReceivePacked(s, cells[c].data(), QuestCamera::kRawW / factors[c], QuestCamera::kRawH / factors[c], packed)) return;
+                } else if (!RecvAll(s, (char*)cells[c].data(), n)) return;
+#ifdef QB_PACING
+                stamps[c] = stamp_ticks;
+                QB_TRACE("received", c, double(stamp_ticks) / freq);
+#endif
                 have[c] = fresh[c] = true;
             }
             if (fresh[0] && fresh[1] && fresh[2] && fresh[3]) push();
@@ -1714,6 +1806,12 @@ private:
     std::mutex view_m_;
     std::condition_variable view_cv_;
     bool new_picture_ = false;  // one that hasn't been drawn yet
+#ifdef QB_DEFER_REDRAW
+    std::atomic<bool> publishing_view_{false};
+#endif
+#ifdef QB_VIEW_BUFFER
+    int64_t view_due_ = 0;
+#endif
     Clock::time_point adb_ready_at_{};  // worker thread
     HeatLevel heat_level_ = HeatLevel::Unknown;  // under m_
     int heat_cpu_ = 0;                           // under m_
