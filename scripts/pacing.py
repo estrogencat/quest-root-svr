@@ -116,6 +116,8 @@ def analyze(events, start):
                 row["new_set"] = int(b)
             else:
                 row["requested_ms"] = b * 1000
+        if name == "head_gap":
+            row["duration_ms"] = a * 1000
         if name == "wake":
             row["new_set"] = int(a)
         if name == "acquire":

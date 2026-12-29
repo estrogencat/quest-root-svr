@@ -63,8 +63,9 @@ private:
     std::vector<Node> nodes_;
 
     Vec Ray(int x, int y) const {
-        Vec d{(x - view_.eye_w / 2) / (float)view_.focal, -(y - view_.eye_h / 2) / (float)view_.focal, -1};
-        return then_.Dir(d * (1 / Len(d)));
+        const float dx = (float)(x - view_.eye_w / 2), dy = (float)(y - view_.eye_h / 2), r = std::hypot(dx, dy);
+        const float a = r / (float)view_.focal, s = r > 0 ? std::sin(a) / r : 0;
+        return then_.Dir({dx * s, -dy * s, -std::cos(a)});
     }
 
     void Find(int e, Vec p, Node* n) const {

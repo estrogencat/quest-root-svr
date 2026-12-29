@@ -24,40 +24,53 @@
 #include <sys/un.h>
 #include <poll.h>
 #include <time.h>
+#include <pthread.h>
+#include <stdatomic.h>
 
 #include "../src/squeeze.h"
-#include <pthread.h>
 
 // one strip of one picture to pack
 struct pack_job {
-    const uint8_t* img;
+    const uint8_t* src;  // the camera's own 640x480 picture
+    int factor, top;     // rows start here in the smaller one
     int w, h;
-    uint8_t* out;
-    size_t len;
+    uint8_t *img, *out;  // out starts with its size
+    size_t len;          // to send, size included
+    atomic_int done;
 };
-struct pack_part {
+struct pack_run {
     struct pack_job** jobs;
-    int n, step, first;
+    int n;
+    atomic_int next;
 };
+static void pack_one(struct pack_job* j) {
+    for (int y = 0; y < j->h; y++) {
+        const uint8_t* row = j->src + (size_t)(j->top + y) * j->factor * 640;
+        uint8_t* o = j->img + (size_t)y * j->w;
+        if (j->factor == 1) memcpy(o, row, j->w);
+        else for (int x = 0; x < j->w; x++) o[x] = row[x * j->factor];
+    }
+    // the top bit marks a strip sent as is, if packing didn't make it smaller
+    uint32_t raw = (uint32_t)(j->w * j->h), size = (uint32_t)sq_pack(j->img, j->w, j->h, j->out + 4);
+    if (size >= raw) {
+        memcpy(j->out + 4, j->img, raw);
+        size = raw | 0x80000000u;
+    }
+    memcpy(j->out, &size, 4);
+    j->len = 4 + (size & 0x7fffffffu);
+    atomic_store(&j->done, 1);
+}
+static int pack_next(struct pack_run* r) {
+    int i = atomic_fetch_add(&r->next, 1);
+    if (i >= r->n) return 0;
+    pack_one(r->jobs[i]);
+    return 1;
+}
 static void* pack_some(void* arg) {
-    struct pack_part* p = arg;
-    for (int i = p->first; i < p->n; i += p->step) p->jobs[i]->len = sq_pack(p->jobs[i]->img, p->jobs[i]->w, p->jobs[i]->h, p->jobs[i]->out);
+    while (pack_next(arg)) {}
     return NULL;
 }
-// shares the strips between four threads, this one included
-static void pack_all(struct pack_job** jobs, int n) {
-    enum { kThreads = 4 };
-    pthread_t t[kThreads];
-    struct pack_part parts[kThreads];
-    int started[kThreads] = {0};
-    for (int i = 0; i < kThreads; i++) parts[i] = (struct pack_part){jobs, n, kThreads, i};
-    for (int i = 1; i < kThreads; i++) started[i] = !pthread_create(&t[i], NULL, pack_some, &parts[i]);
-    pack_some(&parts[0]);
-    for (int i = 1; i < kThreads; i++) {
-        if (started[i]) pthread_join(t[i], NULL);
-        else pack_some(&parts[i]);
-    }
-}
+
 #include <sys/wait.h>
 #include <errno.h>
 #include <signal.h>
@@ -82,6 +95,26 @@ static int writeall(int fd, const void* buf, size_t n) {
         p += w; n -= w;
     }
     return 0;
+}
+
+// packs strips on four threads, this one included, and sends each in order as soon as it's ready,
+// so the wifi is already busy with the first while the rest are being packed
+static int pack_and_send(int fd, struct pack_job** jobs, int n, uint64_t* sent) {
+    enum { kHelpers = 3 };
+    struct pack_run run = {jobs, n, 0};
+    pthread_t t[kHelpers];
+    int started = 0, bad = 0;
+    for (int i = 0; i < n; i++) atomic_store(&jobs[i]->done, 0);
+    while (started < kHelpers && !pthread_create(&t[started], NULL, pack_some, &run)) started++;
+    for (int i = 0; i < n && !bad; i++) {
+        while (!atomic_load(&jobs[i]->done))
+            if (!pack_next(&run)) usleep(100);
+        bad = writeall(fd, jobs[i]->out, jobs[i]->len);
+        *sent += jobs[i]->len;
+    }
+    if (bad) atomic_store(&run.next, n);
+    for (int i = 0; i < started; i++) pthread_join(t[i], NULL);
+    return bad;
 }
 
 static long long now_ms(void) {
@@ -710,16 +743,16 @@ int main(int argc, char** argv) {
     }
     uint8_t* ds = malloc(outlen);
     struct pack_job jobs[NC * SQ_STRIPS];
-    uint8_t* cell_ds[NC];
     for (int c = 0; c < NC; c++) {
-        cell_ds[c] = pack ? malloc(cell_len[c]) : NULL;
         for (int i = 0; i < SQ_STRIPS && pack; i++) {
             struct pack_job* j = &jobs[c * SQ_STRIPS + i];
             int w = STREAM_W / cell_factor[c], h = STREAM_H / cell_factor[c];
             j->w = w;
             j->h = sq_strip_rows(h, i);
-            j->img = cell_ds[c] + (size_t)sq_strip_top(h, i) * w;
-            j->out = malloc(sq_bound(j->w, j->h));
+            j->factor = cell_factor[c];
+            j->top = sq_strip_top(h, i);
+            j->img = malloc((size_t)j->w * j->h);
+            j->out = malloc(4 + sq_bound(j->w, j->h));
         }
     }
     if (pack) fprintf(stderr, "packing pictures\n");
@@ -829,7 +862,7 @@ int main(int argc, char** argv) {
                 for (int c = 0; c < NC; c++)
                     if (mask & (1 << c)) { ms = changed_ms[pick[c]]; break; }
                 uint8_t hdr[13];
-                memcpy(hdr, pack ? "QC5FRAME" : "QC4FRAME", 8);
+                memcpy(hdr, pack ? "QC6FRAME" : "QC4FRAME", 8);
                 hdr[8] = mask;
                 memcpy(hdr + 9, &ms, 4);
                 if (writeall(out_fd, hdr, 13)) goto client_gone;
@@ -838,30 +871,17 @@ int main(int argc, char** argv) {
                     struct pack_job* todo[NC * SQ_STRIPS];
                     for (int c = 0; c < NC; c++) {
                         if (!(mask & (1 << c))) continue;
-                        downsample(cam[pick[c]], cell_factor[c], cell_ds[c]);
-                        for (int i = 0; i < SQ_STRIPS; i++) todo[njobs++] = &jobs[c * SQ_STRIPS + i];
+                        for (int i = 0; i < SQ_STRIPS; i++) {
+                            jobs[c * SQ_STRIPS + i].src = cam[pick[c]];
+                            todo[njobs++] = &jobs[c * SQ_STRIPS + i];
+                        }
+                        raw_bytes += cell_len[c];
                     }
-                    pack_all(todo, njobs);
+                    if (pack_and_send(out_fd, todo, njobs, &sent_bytes)) goto client_gone;
                 }
                 for (int c = 0; c < NC; c++) {
                     if (!(mask & (1 << c))) continue;
-                    if (pack) {
-                        // a size first, then each strip's size. the top bit marks a picture sent as
-                        // is, if packing didn't make it smaller
-                        uint32_t sizes[SQ_STRIPS + 1], total = 4 * SQ_STRIPS;
-                        for (int i = 0; i < SQ_STRIPS; i++) total += (uint32_t)(sizes[i + 1] = (uint32_t)jobs[c * SQ_STRIPS + i].len);
-                        int raw = total >= (uint32_t)cell_len[c];
-                        sizes[0] = raw ? (uint32_t)cell_len[c] | 0x80000000u : total;
-                        if (raw) {
-                            if (writeall(out_fd, sizes, 4) || writeall(out_fd, cell_ds[c], cell_len[c])) goto client_gone;
-                        } else {
-                            if (writeall(out_fd, sizes, sizeof sizes)) goto client_gone;
-                            for (int i = 0; i < SQ_STRIPS; i++)
-                                if (writeall(out_fd, jobs[c * SQ_STRIPS + i].out, jobs[c * SQ_STRIPS + i].len)) goto client_gone;
-                        }
-                        raw_bytes += cell_len[c];
-                        sent_bytes += 4 + (sizes[0] & 0x7fffffffu);
-                    } else {
+                    if (!pack) {
                         downsample(cam[pick[c]], cell_factor[c], ds);
                         if (writeall(out_fd, ds, cell_len[c])) goto client_gone;
                     }

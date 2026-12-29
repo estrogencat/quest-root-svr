@@ -461,6 +461,17 @@ bool Adb::SetNightDisplay(const std::string& serial, bool on, int kelvin) {
     return r.ran && !r.timed_out && r.out.find("successfully") != std::string::npos;
 }
 
+bool Adb::SetMicNoise(const std::string& serial, int mode) {
+    // the filter may turn sound down by at most this much: 0 is no limit, 10362 is 10 db
+    const std::string most = mode == 1 ? "10362" : "0", bypass = mode == 2 ? "On" : "Off";
+    ProcResult r = RunRoot(serial,
+        "if tinymix 'Mic DSP Enable' | grep -q On; then "
+        "tinymix 'Mic DSP Bypass' | grep -q ': " + bypass + "' || { tinymix 'Mic DSP Bypass' " + (mode == 2 ? "1" : "0") + " && echo changed; }; "
+        "tinymix 'MIC DSP MaxNR for AEC' | grep -q ': " + most + " ' || { tinymix 'MIC DSP MaxNR for AEC' " + most + " && echo changed; }; fi",
+        8000);
+    return r.ran && !r.timed_out && r.out.find("changed") != std::string::npos;
+}
+
 void Adb::KeepFanBoost(const std::string& serial, int percent) {
     RunRoot(serial, "echo " + std::to_string(FanPwm(percent)) + " > /data/local/tmp/quest_fan.level",
         5000);

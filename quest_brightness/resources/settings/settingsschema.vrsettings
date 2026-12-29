@@ -238,6 +238,37 @@
 				"off_label": "Off"
 			},
 			{
+				"name": "/driver_quest_brightness/space_sound",
+				"control": "label",
+				"label": ""
+			},
+			{
+				"name": "/driver_quest_brightness/heading_sound",
+				"control": "label",
+				"label": "SOUND"
+			},
+			{
+				"name": "/settings/driver_quest_brightness/mic_noise_reduction",
+				"control": "segment",
+				"type": "int",
+				"label": "Microphone Noise Reduction",
+				"text": "Your headset filters its microphone so hard that it can cut into your voice. Gentle limits how much it takes away. Off sounds the most natural, but lets in more background noise, and others may hear an echo if you use the headset's speakers. Quest 2 only for now. Needs root.",
+				"options": [
+					{
+						"value": 0,
+						"label": "Normal"
+					},
+					{
+						"value": 1,
+						"label": "Gentle"
+					},
+					{
+						"value": 2,
+						"label": "Off"
+					}
+				]
+			},
+			{
 				"name": "/driver_quest_brightness/space_connection",
 				"control": "label",
 				"label": ""

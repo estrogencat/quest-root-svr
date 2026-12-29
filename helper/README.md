@@ -57,7 +57,7 @@ down, 0 and 3 the upper pair looking out to the sides.
 ### Usage
 
 ```
-QCAM_KEY=<key> qcam <stream|tcp|net> <factor> <port> <camera mask> [upper factor]
+QCAM_KEY=<key> qcam <stream|tcp|net> <factor> <port> <camera mask> [upper factor] [pack]
 qcam inject <process name> <library path> [seconds to wait for it]
 ```
 
@@ -69,6 +69,7 @@ qcam inject <process name> <library path> [seconds to wait for it]
 - `factor` shrinks each picture (1 = 640x480, 2 = 320x240, ...). `upper factor` does the same for
   cameras 0 and 3, which the add-on sends at half size since they only fill the edges of the view.
 - `camera mask` picks the cameras, a bit per camera (15 = all four).
+- `pack` set to 1 packs the pictures without losing anything, to take up less of your Wi-Fi.
 
 `inject` loads a library into a running app (or one that's about to start, if you give it a wait).
 It stops one of the app's idle threads with ptrace, calls `dlopen` in it, and lets it carry on.
@@ -80,7 +81,8 @@ In `net` and `tcp` mode it keeps listening after a viewer disconnects, so reconn
 
 Each message is `QC4FRAME`, a byte saying which cameras follow, the time the picture arrived from
 the camera in ms (little-endian u32, the headset's clock), then the pictures of just the cameras
-that changed.
+that changed. Packed ones start with `QC6FRAME` instead, and each picture comes as 4 strips: a size
+(little-endian u32, the top bit means it isn't packed), then the strip. `src/squeeze.h` unpacks them.
 
 Nothing on the headset is modified. Everything resets when the sensors service or the headset
 restarts, and the helper leaves only `/data/local/tmp/qcam` and its log.
@@ -91,7 +93,7 @@ restarts, and the helper leaves only `/data/local/tmp/qcam` and its log.
 `gcc-aarch64-linux-gnu` on Debian or Ubuntu, which also works in WSL):
 
 ```
-aarch64-linux-gnu-gcc -O2 -static qcam.c -o ../quest_brightness/resources/qcam
+aarch64-linux-gnu-gcc -O2 -static -pthread qcam.c -o ../quest_brightness/resources/qcam
 ```
 
 `libqhands.so` is an Android library, built with clang against the headset's own `libc.so`,

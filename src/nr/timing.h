@@ -24,9 +24,27 @@ struct Clock {
 
 class Timing {
 public:
-    static constexpr int kTries = 17;
-    static constexpr double kTry = 0.004, kFirst = -0.012;  // -12 to 52 ms. steamvr's positions can run late
+    static constexpr int kTries = 26;
+    static constexpr double kTry = 0.004, kFirst = -0.020;  // -20 to 80 ms. steamvr's positions can run late, more so when the wifi's busy
     double delay = 0.036;                  // typical for a quest 2 through virtual desktop
+
+    // the delay is about 22 ms shorter while a game runs at half rate. that's known from how often
+    // head positions come in, so switch right away instead of learning it all over again
+    void Rate(double gap) {
+        if (gap <= 0) return;
+        if (gap_ == 0) gap_ = gap;
+        const bool half = gap > gap_;
+        changed_ = std::max(gap, gap_) > 1.5 * std::min(gap, gap_) ? changed_ + 1 : 0;
+        if (changed_ < 10) return;  // a short hiccup looks the same at first
+        changed_ = 0;
+        gap_ = gap;
+        usual_[!half] = delay;
+        delay = std::isnan(usual_[half]) ? std::clamp(delay + (half ? -0.022 : 0.022), kFirst + kTry, kFirst + (kTries - 2) * kTry) : usual_[half];
+        std::fill_n(score_, kTries, 0.0);
+        std::fill_n(quick_, kTries, 0.0);
+        quick_count_ = 0;
+        seen_ = 25;  // so it gets to fine-tune the guess sooner
+    }
 
 #ifdef QB_SMOOTH_TIMING
     // ease corrections unless the same moment in the tracking history shifted with them
@@ -44,7 +62,7 @@ public:
                 for (int j = 0; j < 4; j++) {
                     const double shift = sample(applied_, i, j) - sample(delay, i, j);
                     motion += shift * shift;
-                    for (int t : {1, 3, 5}) {
+                    for (int t : {3, 5, 7}) {  // -8, 0 and 8 ms
                         const double revised = sample(kFirst + t * kTry + gap, i, j);
                         const double error = revised - before_.head[t][i][j] - shift;
                         residual += error * error;
@@ -116,8 +134,10 @@ public:
             mean += miss[t] / kTries;
         }
         const double weight = std::min(spread * 50, 2.0f);
-        const auto [low, high] = std::minmax_element(miss, miss + kTries);
-        const double range = *high - *low;
+        // how clear the answer is, judged by the delays around it (32 ms each way)
+        const double* low = std::min_element(miss, miss + kTries);
+        const int mid = std::clamp((int)(low - miss), 8, kTries - 9);
+        const double range = *std::max_element(miss + mid - 8, miss + mid + 9) - *low;
 #ifdef QB_TRANSLATION_TIMING
         if (slide) {
             // keep the weaker evidence separate from turns
@@ -157,6 +177,8 @@ public:
 #endif
 
 private:
+    double gap_ = 0, usual_[2] = {NAN, NAN};  // usual delays at full and half rate
+    int changed_ = 0;
 #ifdef QB_SMOOTH_TIMING
     double applied_ = 0.036;
 #endif

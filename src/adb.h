@@ -77,6 +77,10 @@ public:
     bool GetNightDisplay(const std::string& serial, bool* on, int* kelvin);
     bool SetNightDisplay(const std::string& serial, bool on, int kelvin);
 
+    // how hard the headset filters its microphone: 0 as normal, 1 gentler, 2 not at all. android puts
+    // its own values back each time the microphone opens. true if anything had to change. needs root.
+    bool SetMicNoise(const std::string& serial, int mode);
+
     // starts the camera helper (qcam) on the headset: it hands over the camera images once, then
     // serves the chosen cameras (bit per camera) on a tcp port over wifi
     bool StartCamera(const std::string& serial, const std::wstring& local_binary, const std::string& view_key, int factor, int top_factor, int port,

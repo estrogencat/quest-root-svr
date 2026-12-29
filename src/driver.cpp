@@ -14,7 +14,7 @@
 #include <ws2tcpip.h>
 #include "pacing.h"
 #include "view_pacing.h"
-#include "squeeze.h"
+#include "unpacker.h"
 
 #include <openvr_driver.h>
 #include <shellapi.h>
@@ -77,6 +77,7 @@ constexpr char hand_controller[] = "one_hand_one_controller";
 constexpr char hand_models[] = "hand_models";
 constexpr char night_display[] = "night_display";
 constexpr char night_warmth[] = "night_display_kelvin";
+constexpr char mic_noise[] = "mic_noise_reduction";  // a MicNoise
 constexpr char passthrough[] = "camera_passthrough";
 constexpr char passthrough_factor[] = "passthrough_factor";      // hidden: 1 = full size, 2 = half
 constexpr char passthrough_top_factor[] = "passthrough_top_factor";  // hidden: same, for the upper cameras
@@ -91,6 +92,7 @@ enum class Status { Starting, Searching, Active, Off, NoAdb, NeedsPermission, Ca
 
 // values match the buttons in settingsschema.vrsettings
 enum FanMode { kFanOff = 0, kFanWhenHot = 1, kFanAlways = 2 };
+enum MicNoise { kMicNormal = 0, kMicGentle = 1, kMicOff = 2 };
 
 enum class HeatLevel { Unknown, Normal, SlowingDown, VeryHot };
 
@@ -241,6 +243,7 @@ struct Config {
     bool guardian_sync = true;
     bool night_display = false;
     int night_kelvin = 2856;
+    int mic_noise = kMicNormal;
     bool hand_controller = false;
     bool hand_models = false;
     bool passthrough = false;
@@ -255,6 +258,7 @@ struct Config {
                smooth == o.smooth && off_when_removed == o.off_when_removed && tell_steamvr == o.tell_steamvr &&
                fan_boost == o.fan_boost && fan_speed == o.fan_speed && fan_when_hot == o.fan_when_hot &&
                guardian_sync == o.guardian_sync && night_display == o.night_display && night_kelvin == o.night_kelvin &&
+               mic_noise == o.mic_noise &&
                hand_controller == o.hand_controller && hand_models == o.hand_models &&
                passthrough == o.passthrough &&
                passthrough_factor == o.passthrough_factor && passthrough_top_factor == o.passthrough_top_factor &&
@@ -419,6 +423,7 @@ private:
         c.fan_speed = std::clamp(GetInt(key::fan_speed, 100), 40, 100);
         c.guardian_sync = GetBool(key::guardian_sync, true);
         c.night_display = GetBool(key::night_display, false);
+        c.mic_noise = std::clamp(GetInt(key::mic_noise, kMicNormal), (int)kMicNormal, (int)kMicOff);
         c.night_kelvin = std::clamp(GetInt(key::night_warmth, 2856), 2000, 5000);
         c.hand_controller = GetBool(key::hand_controller, false);
         c.hand_models = GetBool(key::hand_models, false);
@@ -457,7 +462,7 @@ private:
                     if (c.hand_models) vdhook::WatchDeviceAdded();
                 }
                 if (c.night_display != cfg_.night_display || c.night_kelvin != cfg_.night_kelvin ||
-                    c.hand_controller != cfg_.hand_controller || c.hand_models != cfg_.hand_models)
+                    c.mic_noise != cfg_.mic_noise || c.hand_controller != cfg_.hand_controller || c.hand_models != cfg_.hand_models)
                     extras_wake_ = true;
                 cfg_ = c;
                 if (address_changed) want_poll_ = true;
@@ -812,14 +817,25 @@ private:
                 serial = wear_serial_;
             }
             if (serial.empty() || (!adb.Found() && !adb.Locate(cfg.adb_path))) continue;
-            if (woke) SyncNightDisplay(adb, serial, cfg);  // a change made in steamvr goes out right away
+            if (woke) {  // a change made in steamvr goes out right away
+                SyncNightDisplay(adb, serial, cfg);
+                SyncMic(adb, serial, cfg);
+            }
             SyncHands(adb, serial, cfg);
             if (Clock::now() < next) continue;
             next = Clock::now() + std::chrono::seconds(cfg.reapply_seconds);
             UpdateHeat(adb, serial, cfg);
             if (cfg.guardian_sync) SyncGuardian(adb, serial);
             SyncNightDisplay(adb, serial, cfg);
+            SyncMic(adb, serial, cfg);
         }
+    }
+
+    void SyncMic(Adb& adb, const std::string& serial, const Config& cfg) {
+        if (cfg.mic_noise == kMicNormal && !mic_changed_) return;
+        if (adb.SetMicNoise(serial, cfg.mic_noise))
+            Log("microphone noise reduction is %s", cfg.mic_noise == kMicOff ? "off" : cfg.mic_noise == kMicGentle ? "gentle" : "back to normal");
+        mic_changed_ = cfg.mic_noise != kMicNormal;
     }
 
     // virtual desktop's hand + controller mode, and the hand models for its hand devices. both
@@ -1415,6 +1431,36 @@ private:
         return pose.bPoseIsValid;
     }
 
+    static TrackedDevicePose_t HeadAgo(double seconds) {
+        TrackedDevicePose_t pose{};
+        VRServerDriverHost()->GetRawTrackedDevicePoses((float)-seconds, &pose, 1);
+        return pose;
+    }
+
+    // the usual time between the positions virtual desktop sends, which doubles when a game runs at
+    // half rate. steamvr fills in the moments between them, but each real one has its own speed
+    static double HeadGap() {
+        std::vector<int> gaps;
+        TrackedDevicePose_t last = HeadAgo(0.040);
+        int since = -1;
+        for (int i = 1; i <= 60; i++) {
+            TrackedDevicePose_t p = HeadAgo(0.040 + i * 0.004);
+            if (since >= 0) since++;
+            if (memcmp(&p.vAngularVelocity, &last.vAngularVelocity, sizeof p.vAngularVelocity) != 0) {
+                if (since > 0) gaps.push_back(since);
+                since = 0;
+            }
+            last = p;
+        }
+        if (gaps.size() < 4) return 0;
+        // the middle half's average, so a short freeze doesn't count
+        std::sort(gaps.begin(), gaps.end());
+        double sum = 0;
+        const size_t from = gaps.size() / 4, to = gaps.size() - from;
+        for (size_t i = from; i < to; i++) sum += gaps[i];
+        return sum / (to - from) * 0.004;
+    }
+
     // the cameras give 25 pictures a second, each a bit old by the time it gets here. this redraws
     // the newest for where the head is now: as soon as it's there, and again halfway to the next one
     void ViewLoop() {
@@ -1423,6 +1469,7 @@ private:
         const int64_t freq = fq.QuadPart;
         timeBeginPeriod(1);
         int64_t next = 0;
+        [[maybe_unused]] bool moving = false;
 #ifdef QB_DEFER_REDRAW
         bool extra = false;
 #endif
@@ -1453,6 +1500,7 @@ private:
                     auto remaining = view_due_ - now.QuadPart;
                     if (remaining > 0) {
                         QB_START(hold);
+                        if (moving) remaining = std::min(remaining, std::max<int64_t>(next - now.QuadPart, 0));
                         auto due = view_due_;
                         view_cv_.wait_for(lk, std::chrono::duration<double>(double(remaining) / freq),
                                           [&] { return view_due_ != due; });
@@ -1467,19 +1515,30 @@ private:
 #ifdef QB_DEFER_REDRAW
             extra = !fresh;
 #endif
-            // the second time, leave some slack for a picture that's a bit late
-            next = now.QuadPart + freq * (fresh ? 20 : 27) / 1000;
+            const TrackedDevicePose_t newest = HeadAgo(0);
+            const float* v = newest.vVelocity.v;
+            moving = v[0] * v[0] + v[1] * v[1] + v[2] * v[2] > 0.1f * 0.1f;
+            // about every refresh while leaning or walking, as steamvr only makes up for turning.
+            // otherwise twice a picture, with some slack for one that's a bit late
+            next = now.QuadPart + freq * (moving ? 12 : fresh ? 20 : 27) / 1000;
             double zoom;
             {
                 std::lock_guard<std::mutex> lk(m_);
                 zoom = cfg_.passthrough_size / 100.0;
             }
-            // a hair ago, so the position is known rather than guessed
-            int64_t at = now.QuadPart - freq * 3 / 1000;
+            // long enough ago that the next real position is in. anything newer is a guess that steamvr
+            // corrects a moment later, which shakes the room
+            const double gap = camera_.head_gap, settled = std::clamp((gap > 0 ? gap : 0.0125) + 0.008, 0.016, 0.036);
+            int64_t at = now.QuadPart - (int64_t)(freq * settled);
             double head[3][4];
             QB_TRACE("wake", fresh, double(at) / freq);
-            if (HeadAt((double)at / (double)freq, head)) camera_.PushView(head, zoom, at);
-            else QB_TRACE("no_pose");
+            if (HeadAt((double)at / (double)freq, head)) {
+                // drawn from where the head's about to be, or the room trails behind when leaning
+                for (int i = 0; i < 3; i++) head[i][3] += v[i] * (settled + 0.020);
+                camera_.PushView(head, zoom, at);
+            } else {
+                QB_TRACE("no_pose");
+            }
         }
         timeEndPeriod(1);
     }
@@ -1490,35 +1549,29 @@ private:
         return true;
     }
 
-    // reads frames from the helper and hands them to steamvr, until it's no longer wanted
-    // one picture sent as strips packed on their own (see squeeze.h), unpacked side by side
-    bool ReceivePacked(SOCKET s, uint8_t* img, int w, int h, std::vector<uint8_t>& buf) {
-        uint32_t total;
-        if (!RecvAll(s, (char*)&total, 4)) return false;
-        if (total & 0x80000000u) return (total & 0x7fffffffu) == (uint32_t)(w * h) && RecvAll(s, (char*)img, w * h);
-        if (total < 4 * SQ_STRIPS || total > sq_bound(w, h) + 4 * SQ_STRIPS) return false;
-        buf.resize(total);
-        if (!RecvAll(s, (char*)buf.data(), (int)total)) return false;
-        uint32_t sizes[SQ_STRIPS];
-        memcpy(sizes, buf.data(), sizeof sizes);
-        size_t at = sizeof sizes;
-        const uint8_t* starts[SQ_STRIPS];
+    // one picture, in strips that get unpacked while the next ones are still on their way
+    bool ReceivePacked(SOCKET s, uint8_t* img, int w, int h, Unpacker::Strip (&strips)[SQ_STRIPS], Unpacker& unpacker) {
         for (int i = 0; i < SQ_STRIPS; i++) {
-            if (sizes[i] > total - at) return false;
-            starts[i] = buf.data() + at;
-            at += sizes[i];
+            Unpacker::Strip& strip = strips[i];
+            strip.out = img + (size_t)sq_strip_top(h, i) * w;
+            strip.w = w;
+            strip.h = sq_strip_rows(h, i);
+            const uint32_t raw = (uint32_t)(w * strip.h);
+            uint32_t size;
+            if (!RecvAll(s, (char*)&size, 4)) return false;
+            if (size & 0x80000000u) {  // sent as is
+                if ((size & 0x7fffffffu) != raw || !RecvAll(s, (char*)strip.out, (int)raw)) return false;
+                continue;
+            }
+            if (size >= raw) return false;
+            strip.packed.resize(size);
+            if (!RecvAll(s, (char*)strip.packed.data(), (int)size)) return false;
+            unpacker.Add(&strip);
         }
-        std::atomic<bool> ok{true};
-        auto strip = [&](int i) {
-            if (!sq_unpack(starts[i], sizes[i], img + (size_t)sq_strip_top(h, i) * w, w, sq_strip_rows(h, i))) ok = false;
-        };
-        std::thread others[SQ_STRIPS - 1];
-        for (int i = 1; i < SQ_STRIPS; i++) others[i - 1] = std::thread(strip, i);
-        strip(0);
-        for (auto& t : others) t.join();
-        return ok;
+        return true;
     }
 
+    // reads frames from the helper and hands them to steamvr, until it's no longer wanted
     void ReceiveFrames(SOCKET s, int factor, int top_factor) {
         int factors[4];
         for (int c = 0; c < 4; c++) factors[c] = (c == 0 || c == 3) ? top_factor : factor;
@@ -1539,8 +1592,9 @@ private:
 #endif
         bool first = true;
         int frames = 0;
-        static const char kMagic[] = "QC4FRAME";  // QC5FRAME has packed pictures
-        std::vector<uint8_t> packed;
+        static const char kMagic[] = "QC4FRAME";  // QC6FRAME has packed pictures
+        Unpacker::Strip strips[4][SQ_STRIPS];
+        Unpacker unpacker;  // after what it writes to, so it stops first
 
         // one picture per round of camera frames. the cameras take their pictures together, but
         // they can arrive a few ms apart; mixing a new frame from one with an old one from another
@@ -1564,6 +1618,8 @@ private:
 #ifdef QB_DEFER_REDRAW
             publishing_view_ = true;
 #endif
+            camera_.head_gap = HeadGap();
+            QB_TRACE("head_gap", camera_.head_gap);
             camera_.PushFrame(pics, factors, size / 100.0, set_stamp + best, &Provider::HeadAt, nr);
             LARGE_INTEGER now;
             QueryPerformanceCounter(&now);
@@ -1586,13 +1642,13 @@ private:
         while (!stop_ && passthrough_on_ && camera_.Wanted()) {
             char hdr[13];
             if (!RecvAll(s, hdr, 8)) return;
-            auto known = [&] { return memcmp(hdr, kMagic, 2) == 0 && (hdr[2] == '4' || hdr[2] == '5') && memcmp(hdr + 3, kMagic + 3, 5) == 0; };
+            auto known = [&] { return memcmp(hdr, kMagic, 2) == 0 && (hdr[2] == '4' || hdr[2] == '6') && memcmp(hdr + 3, kMagic + 3, 5) == 0; };
             while (!known()) {  // resync
                 memmove(hdr, hdr + 1, 7);
                 if (!RecvAll(s, hdr + 7, 1)) return;
             }
             if (!RecvAll(s, hdr + 8, 5)) return;
-            const bool is_packed = hdr[2] == '5';
+            const bool is_packed = hdr[2] == '6';
             uint8_t mask = (uint8_t)hdr[8];
             uint32_t stamp32;
             memcpy(&stamp32, hdr + 9, 4);
@@ -1623,7 +1679,7 @@ private:
                 int n = (QuestCamera::kRawW / factors[c]) * (QuestCamera::kRawH / factors[c]);
                 cells[c].resize((size_t)n);
                 if (is_packed) {
-                    if (!ReceivePacked(s, cells[c].data(), QuestCamera::kRawW / factors[c], QuestCamera::kRawH / factors[c], packed)) return;
+                    if (!ReceivePacked(s, cells[c].data(), QuestCamera::kRawW / factors[c], QuestCamera::kRawH / factors[c], strips[c], unpacker)) return;
                 } else if (!RecvAll(s, (char*)cells[c].data(), n)) return;
 #ifdef QB_PACING
                 stamps[c] = stamp_ticks;
@@ -1631,6 +1687,7 @@ private:
 #endif
                 have[c] = fresh[c] = true;
             }
+            if (!unpacker.Wait()) return;
             if (fresh[0] && fresh[1] && fresh[2] && fresh[3]) push();
         }
     }
@@ -1823,6 +1880,7 @@ private:
     std::atomic<bool> night_on_{false};
     std::atomic<int> night_kelvin_{2856};
     bool night_known_ = false;
+    bool mic_changed_ = false;
     bool night_pull_ = false;  // under m_
     // guardian sync (extras thread, apart from the hand-over under m_)
     Clock::time_point next_guardian_{};

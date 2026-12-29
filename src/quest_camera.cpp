@@ -115,7 +115,8 @@ int64_t QuestCamera::Now() const {
     return t.QuadPart;
 }
 
-double QuestCamera::Focal() const { return (kEyeW / 2.0) / std::tan(kEyeFovDeg * 3.14159265358979 / 360.0); }
+double QuestCamera::Focal() const { return kEyeW / (kEyeFovDeg * 3.14159265358979 / 180.0); }
+double QuestCamera::FlatFocal() const { return (kEyeW / 2.0) / std::tan(kEyeFovDeg * 3.14159265358979 / 360.0); }
 
 void QuestCamera::Configure(const CameraCal cams[kCams], double distance_m, bool yuyv) {
     yuyv_ = yuyv;
@@ -191,6 +192,7 @@ void QuestCamera::Denoise(const uint8_t* const cams[kCams], const int factor[kCa
     fr.taken = taken;
     fr.head_at = head_at;
     fr.strength = nr;
+    fr.head_gap = head_gap;
     for (int c = 0; c < kCams; c++) {
         const size_t n = (size_t)(kRawW / factor[c]) * (kRawH / factor[c]);
         clean_[c].resize(n);
@@ -229,8 +231,8 @@ bool QuestCamera::Setup(PropertyContainerHandle_t h) {
     float ipd = props->GetFloatProperty(h, Prop_UserIpdMeters_Float, &pe);
     if (pe == TrackedProp_Success && ipd > 0.045f && ipd < 0.085f) ipd_ = ipd;
 
-    // the pictures are already straightened, so there's no lens to describe
-    std::vector<int32_t> funcs = {VRDistortionFunctionType_None, VRDistortionFunctionType_None};
+    // a perfectly even fisheye, so nothing to correct on top of that
+    std::vector<int32_t> funcs = {VRDistortionFunctionType_FTheta, VRDistortionFunctionType_FTheta};
     props->SetPropertyVector(h, Prop_CameraDistortionFunction_Int32_Array, k_unInt32PropertyTag, &funcs);
     std::vector<double> coeffs(16, 0.0);
     props->SetPropertyVector(h, Prop_CameraDistortionCoefficients_Float_Array, k_unFloatPropertyTag, &coeffs);
@@ -296,7 +298,7 @@ bool QuestCamera::Setup(PropertyContainerHandle_t h) {
 }
 
 void QuestCamera::BuildLut(const int factor[kCams], double zoom) {
-    // steamvr is told the plain focal length; zoom only changes what's drawn, so it can be tuned live
+    // steamvr isn't told about the zoom; zoom only changes what's drawn, so it can be tuned live
     const double fs = Focal() * zoom;
     lut_zoom_ = zoom;
     const int n = kEyeW * kEyeH;
@@ -318,7 +320,8 @@ void QuestCamera::BuildLut(const int factor[kCams], double zoom) {
         lut_[e].assign((size_t)n * 2, Tap{0, 0, 0, 0, 0});
         for (int j = 0; j < kEyeH; j++)
             for (int i = 0; i < kEyeW; i++) {
-                double d[3] = {(i + 0.5 - kEyeW / 2.0) / fs, -(j + 0.5 - kEyeH / 2.0) / fs, -1};
+                const double x = i + 0.5 - kEyeW / 2.0, y = j + 0.5 - kEyeH / 2.0, r = std::hypot(x, y);
+                double d[3] = {x * std::sin(r / fs) / r, -y * std::sin(r / fs) / r, -std::cos(r / fs)};
                 double len = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
                 double P[3] = {side * ipd_ / 2 + d[0] / len * distance_, d[1] / len * distance_, d[2] / len * distance_};
 
@@ -577,17 +580,19 @@ bool QuestCamera::ResumeVideoStream() {
     return true;
 }
 
-// the pictures are already straight
+// from a spot in the straightened picture to where that is in ours, both 0 to 1 across one eye
 bool QuestCamera::GetCameraDistortion(uint32_t, float u, float v, float* out_u, float* out_v) {
-    *out_u = u;
-    *out_v = v;
+    const double x = (u - 0.5) * kEyeW / FlatFocal(), y = (v - 0.5) * kEyeH / FlatFocal(), r = std::hypot(x, y);
+    const double s = Focal() * (r > 1e-9 ? std::atan(r) / r : 1);
+    *out_u = (float)(0.5 + x * s / kEyeW);
+    *out_v = (float)(0.5 + y * s / kEyeH);
     return true;
 }
 
-// a plain pinhole looking straight ahead, in the units room view expects (x relative to the whole
+// the straightened picture: a plain pinhole looking straight ahead, in the units room view expects (x relative to the whole
 // side-by-side frame)
 bool QuestCamera::GetCameraProjection(uint32_t, EVRTrackedCameraFrameType, float zn, float zf, HmdMatrix44_t* p) {
-    const double fs = Focal();
+    const double fs = FlatFocal();
     memset(p, 0, sizeof *p);
     p->m[0][0] = (float)(fs / kEyeW);
     p->m[1][1] = (float)(2 * fs / kEyeH);
@@ -620,12 +625,13 @@ bool QuestCamera::GetCameraFrameBounds(EVRTrackedCameraFrameType, uint32_t* left
     return true;
 }
 
-bool QuestCamera::GetCameraIntrinsics(uint32_t, EVRTrackedCameraFrameType, HmdVector2_t* focal, HmdVector2_t* center,
+bool QuestCamera::GetCameraIntrinsics(uint32_t, EVRTrackedCameraFrameType type, HmdVector2_t* focal, HmdVector2_t* center,
                                       EVRDistortionFunctionType* dist_type, double coeffs[k_unMaxDistortionFunctionParameters]) {
-    focal->v[0] = focal->v[1] = (float)Focal();
+    const bool ours = type == VRTrackedCameraFrameType_Distorted;
+    focal->v[0] = focal->v[1] = (float)(ours ? Focal() : FlatFocal());
     center->v[0] = kEyeW / 2.0f;
     center->v[1] = kEyeH / 2.0f;
-    *dist_type = VRDistortionFunctionType_None;
+    *dist_type = ours ? VRDistortionFunctionType_FTheta : VRDistortionFunctionType_None;
     for (uint32_t i = 0; i < k_unMaxDistortionFunctionParameters; i++) coeffs[i] = 0.0;
     return true;
 }

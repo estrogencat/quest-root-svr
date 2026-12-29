@@ -7,7 +7,7 @@
 
 #include "../fisheye.h"
 
-constexpr int kNrApi = 3;
+constexpr int kNrApi = 5;
 
 struct NrCamera {
     const uint8_t* in;  // this frame's picture
@@ -23,13 +23,14 @@ struct NrFrame {
     // where the headset was at a moment in the last second (world from head)
     bool (*head_at)(double when, double head[3][4]);
     int strength;             // 0 (off) to 100
+    double head_gap;          // seconds between the headset's real positions lately, 0 if unknown
 };
 
 // one picture to draw: both eyes side by side, as seen from where the head is in `head`
 struct NrView {
     double head[3][4];
     double ipd;
-    double focal;  // pixels
+    double focal;  // pixels per radian from the middle, like a fisheye photo
     int eye_w, eye_h;
     bool yuyv;     // or rgbx
     uint8_t* out;

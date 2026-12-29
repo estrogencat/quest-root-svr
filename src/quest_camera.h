@@ -28,9 +28,11 @@ public:
     static constexpr int kCams = 4;
     static constexpr int kRawW = 640, kRawH = 480;  // what the sensors give
     // each eye's picture. it has to be the index camera's size: steamvr smears yuyv frames of any
-    // other. it's wider than the headset's view (about 95 degrees), so turning doesn't show its edge
+    // other. it's much wider than the headset's view (about 95 degrees), so turning doesn't show its
+    // edge. to stay sharp it's stored like a fisheye photo, and GetCameraDistortion tells steamvr
+    // how to straighten it
     static constexpr int kEyeW = 960, kEyeH = 960;
-    static constexpr double kEyeFovDeg = 114;
+    static constexpr double kEyeFovDeg = 150;
 
     // the lens side, so steamvr can ask about the camera as soon as the headset is added.
     // yuyv sends frames the way the index's camera does (2 bytes a pixel), instead of rgbx.
@@ -47,6 +49,7 @@ public:
     // works out how long before that they were taken. head_at gives the headset's position at a
     // moment in the last second. nr is the noise reduction's strength, 0 (off) to 100.
     // with the dll this only gets the pictures ready, and PushView draws them.
+    std::atomic<double> head_gap{0};  // seconds between the headset's real positions lately
     void PushFrame(const uint8_t* const cams[kCams], const int factor[kCams], double zoom, int64_t stamp_ticks,
                    bool (*head_at)(double when, double head[3][4]), int nr);
     // draws the newest pictures as seen from where the head is at `ticks`, and hands that to
@@ -107,7 +110,8 @@ private:
     uint8_t* Acquire(vr::PropertyContainerHandle_t* block);
     void Submit(vr::PropertyContainerHandle_t block, int64_t capture_ticks);
     int64_t Now() const;
-    double Focal() const;
+    double Focal() const;      // pixels per radian from the middle
+    double FlatFocal() const;  // of the straightened picture
 
     CameraCal cal_[kCams]{};
     double distance_ = 1.5, ipd_ = 0.063;

@@ -445,6 +445,7 @@ __declspec(dllexport) void nr_process(void* p, const NrFrame* fr) {
     NrFrame work = *fr;
     const double taken = nr.clock.Steady(fr->taken);
     double head[3][4];
+    nr.timing.Rate(fr->head_gap);
     nr.timing.Ask([&](double delay, double h[3][4]) { return fr->head_at && fr->head_at(taken - delay, h); });
 #ifdef QB_SMOOTH_TIMING
     const double gap = taken - nr.last_taken;

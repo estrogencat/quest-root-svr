@@ -19,6 +19,7 @@
 		"fan_speed": 100,
 		"night_display": false,
 		"night_display_kelvin": 2856,
+		"mic_noise_reduction": 0,
 		"guardian_play_area": true,
 		"one_hand_one_controller": false,
 		"hand_models": false,
