@@ -92,6 +92,9 @@ enum class Status { Starting, Searching, Active, Off, NoAdb, NeedsPermission, Ca
 
 // values match the buttons in settingsschema.vrsettings
 enum FanMode { kFanOff = 0, kFanWhenHot = 1, kFanAlways = 2 };
+// night display's range. any lower and the headset's own math turns back around, even to blue
+constexpr int kWarmest = 2200, kCoolest = 10000;
+
 enum MicNoise { kMicNormal = 0, kMicGentle = 1, kMicOff = 2 };
 
 enum class HeatLevel { Unknown, Normal, SlowingDown, VeryHot };
@@ -424,7 +427,7 @@ private:
         c.guardian_sync = GetBool(key::guardian_sync, true);
         c.night_display = GetBool(key::night_display, false);
         c.mic_noise = std::clamp(GetInt(key::mic_noise, kMicNormal), (int)kMicNormal, (int)kMicOff);
-        c.night_kelvin = std::clamp(GetInt(key::night_warmth, 2856), 2000, 5000);
+        c.night_kelvin = std::clamp(GetInt(key::night_warmth, 2856), kWarmest, kCoolest);
         c.hand_controller = GetBool(key::hand_controller, false);
         c.hand_models = GetBool(key::hand_models, false);
         c.passthrough = GetBool(key::passthrough, false);
@@ -891,7 +894,7 @@ private:
         bool on;
         int kelvin;
         if (!adb.GetNightDisplay(serial, &on, &kelvin)) return;  // no root
-        kelvin = std::clamp(kelvin, 2000, 5000);
+        kelvin = std::clamp(kelvin, kWarmest, kCoolest);
         bool ours_changed = night_known_ && (cfg.night_display != night_on_ || cfg.night_kelvin != night_kelvin_);
         bool theirs_changed = !night_known_ || on != night_on_ || kelvin != night_kelvin_;
         if (ours_changed) {

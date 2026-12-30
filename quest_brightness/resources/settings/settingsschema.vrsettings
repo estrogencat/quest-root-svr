@@ -95,7 +95,7 @@
 				"control": "toggle",
 				"type": "bool",
 				"label": "Night Display",
-				"text": "Makes the picture warmer, so it's easier on your eyes at night. It's the same as Night display in your Quest's quick settings, and they stay in step. Needs root.",
+				"text": "Makes the picture warmer, so it's easier on your eyes at night, or cooler if you turn Warmth up past about 6500. It's the same as Night display in your Quest's quick settings, and they stay in step. Needs root.",
 				"on_label": "On",
 				"off_label": "Off",
 				"on_subsection": [
@@ -104,8 +104,8 @@
 						"control": "slider",
 						"type": "int",
 						"label": "Warmth (lower is warmer)",
-						"min": 2000,
-						"max": 5000,
+						"min": 2200,
+						"max": 10000,
 						"step": 100
 					}
 				]
